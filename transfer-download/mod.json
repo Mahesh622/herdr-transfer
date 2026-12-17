@@ -1,0 +1,2 @@
+{"place":"none","title":"Download files","overlay":{"kind":"popup","at":"top","offset":38,"width":740,"height":0.8},
+"palette":[{"title":"Transfer · Download from worktree","command":"mod.open","args":{"name":"transfer-download"},"words":"files ssh server"}]}

@@ -1,0 +1,4 @@
+{
+  "title": "Quick paste", "place": "none",
+  "overlay": {"kind":"popup","at":"top","offset":38,"width":520,"height":128}
+}

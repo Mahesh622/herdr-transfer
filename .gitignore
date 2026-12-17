@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+.venv/
+*.zip
+# Herdr regenerates these when checking mods.
+transfer*/gpui-kit.d.ts
+transfer*/jsconfig.json

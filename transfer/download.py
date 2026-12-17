@@ -1,0 +1,333 @@
+"""Receive worktree files using the same machine and SSH transports as Transfer."""
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+from bridge import command, call
+
+SCRIPT = r'''
+import os, sys, json, tarfile, shutil, subprocess
+from pathlib import Path
+op, raw, query, extra = sys.argv[1:]
+base = Path(raw.strip() or "~").expanduser()
+
+def project(folder):
+    if shutil.which("git"):
+        p = subprocess.run(["git","-C",str(folder),"rev-parse","--show-toplevel"],capture_output=True)
+        if not p.returncode:
+            folder = Path(os.fsdecode(p.stdout.rstrip(b"\r\n")))
+    return folder.resolve(strict=True)
+
+def scope(folder):
+    folder = folder.absolute()
+    for parent in (folder,*folder.parents):
+        if parent.name=="worktrees" and parent.parent.name==".claude":
+            candidate=parent
+            break
+    else:
+        candidate=project(folder)/".claude"/"worktrees" if folder.is_dir() else folder/".claude"/"worktrees"
+    if candidate.is_dir() and not candidate.is_symlink() and not candidate.parent.is_symlink():
+        return candidate
+    raise ValueError("No .claude/worktrees folder found. Set Project or paste an absolute file path.")
+
+def index():
+    import signal
+    signal.alarm(3)
+    folder=scope(base)
+    current=folder
+    if folder in base.absolute().parents:
+        current=folder/base.absolute().relative_to(folder).parts[0]
+    import time
+    from collections import deque
+    ignore = {".git", "node_modules", ".venv", "venv", "__pycache__", ".cache",
+              ".next", ".turbo", ".pytest_cache", ".mypy_cache", ".gradle",
+              "dist", "build", "target", "coverage", "vendor"}
+    deadline = time.monotonic()+2
+    budget = 30000
+    names=[]
+    skipped=0
+    partial = False
+    pending = deque([folder])
+    # Read names and file types only. Visit docs before source trees.
+    while pending and not partial:
+        here = pending.popleft()
+        prefix = "" if here==folder else here.relative_to(folder).as_posix()+"/"
+        try:
+            with os.scandir(here) as entries:
+                for item in entries:
+                    if budget<=0 or time.monotonic()>=deadline:
+                        partial=True
+                        break
+                    budget-=1
+                    name=item.name
+                    if item.is_dir(follow_symlinks=False):
+                        if name in ignore and here!=folder: continue
+                        child=here/name
+                        if child==current or name in ("docs","screenshots"):
+                            pending.appendleft(child)
+                        else:
+                            pending.append(child)
+                        continue
+                    if not item.is_file(follow_symlinks=False): continue
+                    names.append(prefix+name)
+        except OSError:
+            skipped+=1
+        if time.monotonic()>=deadline: partial=True
+    return dict(folder=str(folder),names=names,partial=partial,skipped=skipped)
+
+if op == "root":
+    print(json.dumps(str(project(base))))
+elif op == "index":
+    import zlib
+    sys.stdout.buffer.write(zlib.compress(json.dumps(index()).encode(),1))
+elif op == "browse":
+    entries = []
+    with os.scandir(base) as scan:
+        for item in scan:
+            if item.name==".git": continue
+            directory=item.is_dir(follow_symlinks=False)
+            if directory or item.is_file(follow_symlinks=False):
+                entries.append([item.name,directory])
+            if len(entries)>500: break
+    entries.sort(key=lambda row:(not row[1],row[0].casefold()))
+    print(json.dumps(dict(rows=entries[:500],limited=len(entries)>500)))
+elif op == "archive":
+    paths = json.loads(extra)
+    def regular(item):
+        if ".git" in Path(item.name).parts: return None
+        # Send each hard-linked file as ordinary bytes.
+        tar.inodes.clear()
+        if item.isfile() or item.isdir(): return item
+        return None
+    with tarfile.open(fileobj=sys.stdout.buffer,mode="w|",dereference=False) as tar:
+        for i,raw in enumerate(paths):
+            p = Path(raw).expanduser()
+            if not p.is_absolute(): p = base / p
+            if p.is_symlink() or not (p.is_file() or p.is_dir()):
+                raise ValueError("Not a regular file or folder: "+str(p))
+            if p.is_dir() and query=="quick":
+                raise ValueError("Use the browser to select folders explicitly")
+            tar.inodes.clear()
+            tar.add(p,arcname=str(i),filter=regular)
+'''
+
+
+def remote(target, op, folder, query="", extra=""):
+    return command(target, op, folder, query, extra, script=SCRIPT)
+
+
+def state(job):
+    if not re.fullmatch(r"[a-zA-Z0-9-]{6,60}", job):
+        raise ValueError("Invalid download ID")
+    folder = Path.home()/".cache/herdr-transfer/jobs"
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return folder/job
+
+
+def receive(req, job):
+    names = req["files"]
+    if not names or len(names)>500:
+        raise ValueError("Select 1–500 files or folders")
+    if req.get("name") and len(names)!=1:
+        raise ValueError("Save As requires one selection")
+    dest = Path(req["dest"]).expanduser()
+    if not dest.is_absolute():
+        raise ValueError("Choose an absolute local folder")
+    dest.mkdir(parents=True,exist_ok=True)
+    outputs = []
+    for raw in names:
+        name = req.get("name") or Path(raw).name
+        if name in ("", ".", "..") or "/" in name or any(ord(c)<32 for c in name):
+            raise ValueError("Invalid filename")
+        out = dest/name
+        if os.path.lexists(out) or out in outputs:
+            raise ValueError("Name already in use: "+name+". Choose Save As or another folder.")
+        outputs.append(out)
+    cancel = job.with_suffix(".cancel")
+    def check():
+        if cancel.exists():
+            raise ValueError("Download cancelled")
+    args = remote(req["target"],"archive",req["root"],"quick" if req.get("quick") else "",json.dumps(names))
+    with tempfile.TemporaryDirectory(dir=dest) as tmp, tempfile.TemporaryFile() as errors:
+        stage = Path(tmp)
+        with tempfile.TemporaryFile(dir=dest) as data:
+            start = time.monotonic()
+            with subprocess.Popen(args,stdin=subprocess.DEVNULL,stdout=data,stderr=errors) as proc:
+                try:
+                    while proc.poll() is None:
+                        check()
+                        if time.monotonic()-start>550:
+                            raise ValueError("Download timed out")
+                        job.write_text(str(os.fstat(data.fileno()).st_size))
+                        time.sleep(.15)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+            if proc.returncode:
+                errors.seek(0)
+                raise ValueError(errors.read().decode(errors="replace").strip()[-250:] or "Download failed")
+            check()
+            data.seek(0)
+            with tarfile.open(fileobj=data,mode="r|") as archive:
+                allowed = {str(i) for i in range(len(names))}
+                for member in archive:
+                    check()
+                    parts = Path(member.name).parts
+                    if not parts or parts[0] not in allowed or ".." in parts:
+                        raise ValueError("Invalid archive path")
+                    path = stage.joinpath(*parts)
+                    if member.isdir():
+                        path.mkdir(parents=True,exist_ok=True)
+                    elif member.isfile():
+                        path.parent.mkdir(parents=True,exist_ok=True)
+                        with archive.extractfile(member) as src, path.open("xb") as out:
+                            while block := src.read(1024*1024):
+                                check()
+                                out.write(block)
+                    else:
+                        raise ValueError("Unexpected archive entry")
+        check()
+        for i, out in enumerate(outputs):
+            if not (stage/str(i)).exists():
+                raise ValueError("Incomplete transfer")
+        # Linux renameat2 with RENAME_NOREPLACE protects even empty existing folders.
+        import ctypes
+        rename = ctypes.CDLL(None,use_errno=True).renameat2
+        for i, out in enumerate(outputs):
+            if rename(-100,os.fsencode(stage/str(i)),-100,os.fsencode(out),1):
+                raise OSError(ctypes.get_errno(),os.strerror(ctypes.get_errno()),str(out))
+    return list(map(str,outputs))
+
+
+def score(needle, path):
+    name = path.rsplit("/",1)[-1]
+    if path==needle or name==needle: return 0
+    n, f, p = needle.casefold(), name.casefold(), path.casefold()
+    if n==f or n==p or p.endswith("/"+n): return 1
+    if n in f: return 2
+    if n in p: return 3
+    words = n.split()
+    if all(w in f for w in words): return 4
+    if all(w in p for w in words): return 5
+    # Reward consecutive letters and shorter gaps within the filename first.
+    compact = "".join(words)
+    for offset, text in ((6,f),(8,p)):
+        pos = -1
+        gaps = 0
+        for ch in compact:
+            next_pos = text.find(ch,pos+1)
+            if next_pos<0: break
+            if pos>=0: gaps += next_pos-pos-1
+            pos = next_pos
+        else: return offset + gaps/(len(text)+1)
+    return None
+
+def cache_path(target, base):
+    import hashlib
+    group = str(base).strip()
+    marker = "/.claude/worktrees"
+    if marker+"/" in group:
+        group=group.split(marker+"/",1)[0]+marker
+    key=hashlib.sha256(json.dumps([target,group]).encode()).hexdigest()
+    return Path.home()/".cache/herdr-transfer/filenames"/key
+
+
+def refresh(req):
+    import zlib
+    args=remote(req["target"],"index",req["root"])
+    try:
+        proc=subprocess.run(args,stdin=subprocess.DEVNULL,capture_output=True,timeout=9)
+    except subprocess.TimeoutExpired:
+        raise ValueError("Refresh timed out. Check the server connection.")
+    if proc.returncode:
+        raise ValueError(proc.stderr.decode(errors="replace").strip()[-240:] or "Refresh failed")
+    raw=proc.stdout
+    data=json.loads(zlib.decompress(raw))
+    for base in {req["root"],data["folder"]}:
+        cache=cache_path(req["target"],base)
+        cache.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=cache.parent,delete=False) as f:
+            f.write(raw)
+        os.replace(f.name,cache)
+    return dict(count=len(data["names"]),partial=data["partial"],skipped=data["skipped"])
+
+
+def find_local(req):
+    import heapq, zlib
+    needle=req["query"].strip()
+    def direct(file):
+        path=Path(file)
+        root=path.parent
+        for p in path.parents:
+            if p.parent.name=="worktrees" and p.parent.parent.name==".claude":
+                root=p
+                break
+        return dict(root=str(root),folder=str(path.parent),rows=[[path.name,False]],
+                    exact=str(file),limited=False)
+    if needle.startswith(("/","~/")):
+        return direct(needle)
+    if not needle or ".." in Path(needle).parts:
+        raise ValueError("Use a filename or a project-relative path")
+    cache=cache_path(req["target"],req["root"])
+    if not cache.exists():
+        raise ValueError("No local file list yet. Click Refresh files once to load worktree names.")
+    data=json.loads(zlib.decompress(cache.read_bytes()))
+    folder=Path(data["folder"])
+    base=Path(req["root"].strip())
+    active=base.relative_to(folder).parts[0]+"/" if folder in base.parents else ""
+    needle=str(Path(needle))
+    if "/" in needle:
+        for prefix in (active,""):
+            if prefix+needle in data["names"]:
+                return direct(folder/(prefix+needle))
+    exact=[rel for rel in data["names"] if rel==needle or rel.endswith("/"+needle)]
+    if len(exact)==1 and not data["skipped"] and not data["partial"]:
+        return direct(folder/exact[0])
+    if exact:
+        ranked=sorted(exact,key=lambda rel:(not rel.startswith(active),len(rel),rel))
+    else:
+        def matches():
+            for rel in data["names"]:
+                rank=score(needle,rel)
+                if rank is not None:
+                    yield (rank,not rel.startswith(active),len(rel),rel)
+        ranked=[entry[-1] for entry in heapq.nsmallest(101,matches())]
+    return dict(root=str(folder),folder=str(folder),rows=[[rel,False] for rel in ranked[:100]],
+                limited=len(ranked)>100,skipped=data["skipped"],duplicates=len(exact),
+                partial=data["partial"],age=int(time.time()-cache.stat().st_mtime))
+
+
+def perform(req):
+    op = req["op"]
+    if op=="index":
+        return refresh(req)
+    if op=="find" or (op=="browse" and req.get("query")):
+        return find_local(req)
+    if op in ("root","browse"):
+        return json.loads(call(remote(req["target"],op,req["root"],req.get("query",""))))
+    job = state(req["job"])
+    if op == "cancel":
+        job.with_suffix(".cancel").touch()
+        return True
+    if op == "progress":
+        return int(job.read_text() or 0) if job.exists() else 0
+    if op != "download":
+        raise ValueError("Unknown action")
+    os.umask(0o077)
+    try:
+        return receive(req,job)
+    finally:
+        job.unlink(missing_ok=True)
+        job.with_suffix(".cancel").unlink(missing_ok=True)
+
+
+if __name__ == "__main__":
+    try:
+        print(json.dumps(perform(json.loads(sys.argv[1]))))
+    except Exception as error:
+        sys.exit(str(error))

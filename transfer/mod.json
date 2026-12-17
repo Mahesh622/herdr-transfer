@@ -1,0 +1,5 @@
+{
+  "title": "Transfer", "place": "none",
+  "overlay": {"kind":"popup","at":"top","offset":38,"width":780,"height":0.83},
+  "palette":[{"title":"Transfer · Save clipboard or attach files","command":"mod.open","args":{"name":"transfer"},"words":"claude codex ssh upload download screenshot"}]
+}
