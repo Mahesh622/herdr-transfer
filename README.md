@@ -36,7 +36,7 @@ To check for and stop older Transfer search jobs, run `python3 stop_searches.py`
 
 ## Reuse previous uploads
 
-Open **Ctrl+Alt+Shift+V** and choose **Recent uploads**. Filter by filename or directory, select one or more files and choose **Copy** or **Copy & paste**. This reuses existing paths without uploading again. **Choose files** opens the local file picker for new uploads.
+Open **Ctrl+Alt+Shift+V** and choose **Recent uploads**. Filter by filename or directory, select one or more files and choose **Copy path** or **Paste**. This reuses existing paths without uploading again. **Choose files** opens the local file picker for new uploads.
 
 Herdr stores the last 50 uploaded paths per destination locally. Opening the picker also lists up to 100 recent regular files directly in the destination upload cache. It does not scan worktrees. Older worktree uploads from before this update will only appear after you upload them again. A saved path may be stale if its file has been moved or deleted.
 
@@ -50,7 +50,7 @@ Open Transfer with **Ctrl+Alt+Shift+V** or find Transfer in the command palette.
 
 1. Check the destination. Native Herdr machine spaces default to that machine. For SSH started inside a local terminal, use **Change**, enter an SSH config alias or user@host, then choose **Use SSH**. **Remember** persists this choice for the space, including other tabs in it. Check it whenever switching hosts. Existing scp-select projects are also listed.
 2. Copy a screenshot, files or plain text. Set the directory and optional filename, including extension. **Save only** saves without pasting. **Save & paste** also inserts the reference into the terminal. Both write the original bytes, without format conversion. A blank name generates a unique name for screenshots and text or preserves copied filenames. Files are private and existing paths are never replaced. Repeated automatic uploads to the cache keep both copies, for example report.xlsx and report-2.xlsx. Quick paste uses the new filename. Explicit Save As names and worktree files stay protected against duplicates. The default cache folder has no automatic cleanup.
-3. Choose **Claude @** or **Codex / Path**. **Copy & paste** replaces the clipboard with the reference and requests a paste in the original terminal without Enter. Claude is preselected when Herdr reports it. Nested SSH may hide the agent. A reference is plain prompt text and is not a guaranteed native image attachment. Use Ctrl+V for Herdr's built-in screenshot forwarding on native remote machines.
+3. **Copy path** copies the raw paths, one per line. **Paste** inserts references into the original terminal without Enter. Herdr automatically selects the @ prefix for Claude. For nested SSH, open **Change** and toggle **Paste format** if needed. A reference is plain prompt text and is not a guaranteed native image attachment. Use Ctrl+V for Herdr's built-in screenshot forwarding on native remote machines.
 4. Alternatively drop local files onto the target or choose files. **Browse both** shows local and destination folders. Click a folder to enter it or a file to transfer immediately. Only regular files are supported. Listings show up to 500 entries. Keep the popup open during transfers. A batch can partly succeed.
 
 The bridge needs Python 3 on both ends, wl-paste on Wayland, and either hc for Herdr machines or OpenSSH with a trusted key and noninteractive login. It runs a small Python helper over the connection. SFTP-only servers and password prompts are unsupported. The Herdr call has a ten-minute timeout. If interrupted, check the destination before retrying.
@@ -65,7 +65,7 @@ After updating with the same install command, open Ctrl+Alt+Shift+V in the agent
 
 - Click a directory to browse or a file to download into **Local folder** (initially ~/Downloads).
 - Choose **docs** or **screenshots**, or type a relative folder like docs/screenshots in **Upload into** and click **Save folder**. Folders are relative to the checkout root even when browsing a subdirectory. **Reset** returns to the cache.
-- **Save to** shows the resolved destination. Save the clipboard, then choose **Copy & paste** to insert its path. The folder is created on first use. Files remain until explicitly removed and may appear as untracked files in Git.
+- **Save to** shows the resolved destination. Save the clipboard, then choose **Paste** to insert its path. The folder is created on first use. Files remain until explicitly removed and may appear as untracked files in Git.
 - Preferences are keyed by destination and checkout root. For manually selected SSH targets, saving a folder also remembers the host and project path for that space. Update the path yourself when changing checkouts inside nested SSH.
 
 ## Clear temporary clips

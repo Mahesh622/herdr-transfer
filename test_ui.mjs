@@ -2,13 +2,16 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
+const pickerSource=readFileSync(new URL("transfer/main.js",import.meta.url),"utf8");
+assert.match(pickerSource,/import \{[^}]*\bwindow\b[^}]*\} from "herdr"/);
+assert.ok(!pickerSource.includes("Copy & paste"));
 const source = readFileSync(new URL("transfer/main.js", import.meta.url),"utf8")
   .replace(/^import [^;]+;/gm,"").replace("export default class Transfer","class Transfer");
 let active = "build/t12";
 const events = [];
 const context = {
   View:class {}, InputState:{new:({value})=>({value:()=>value,on:()=>{}})},
-  focused:()=>({space:"build/s1",terminal:active}),
+  focused:()=>({space:"build/s1",terminal:active,pane:"build/p1"}),
   terminals:()=>[{address:active, program:{key:"claude"}}],
   spaces:()=>[{id:"build/s1",machine:"build"}],
   checking:()=>true,shared:()=>null,props:()=>({overlay:4}),
@@ -26,7 +29,13 @@ assert.equal(view.target,"machine:build");
 view.paths=["/tmp/image.png"];
 view.reference(cx,true);
 await pending;
-assert.deepEqual(events.splice(0),["@/tmp/image.png",4,"terminal.paste"]);
+assert.deepEqual(events.splice(0),["@/tmp/image.png","pane.focus","terminal.paste",4]);
+cx.sleep=async ms=>{if(ms===30)active="other/t1";};
+view.reference(cx,true);
+await pending;
+assert.deepEqual(events.splice(0),["@/tmp/image.png","pane.focus"]);
+active="build/t12";
+cx.sleep=async()=>{};
 view.tag=false;
 view.reference(cx,false);
 assert.deepEqual(events.splice(0),["/tmp/image.png"]);
@@ -171,6 +180,8 @@ console.log("Custom tab, full spreadsheet path, basename and fuzzy-selection che
 
 active="build/t12";
 context.checking=()=>true;
+context.props=()=>({overlay:4});
+cx.read_from_clipboard=()=>clipboard;
 const picker=loadMod("transfer","Transfer",context);
 picker.init({},dc);
 picker.request=async req=>{
@@ -187,7 +198,11 @@ picker.toggleRecent("/tmp/report.xlsx");
 picker.toggleRecent("/tmp/clip.png");
 picker.tag=true;
 picker.reference(cx,false);
-assert.equal(events.at(-1),"@/tmp/report.xlsx @/tmp/clip.png");
+assert.equal(events.at(-1),"/tmp/report.xlsx\n/tmp/clip.png");
+events.length=0;
+picker.reference(cx,true);
+await pending;
+assert.deepEqual(events.splice(0),["@/tmp/report.xlsx @/tmp/clip.png","terminal.paste",4]);
 picker.choose("local");
 assert.equal(picker.paths.length,0);
 assert.equal(picker.recent,null);

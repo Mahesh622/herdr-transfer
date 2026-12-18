@@ -1,7 +1,7 @@
 import { View, div } from "gpui-kit";
 import { Input, InputState, h_flex, v_flex } from "gpui-base";
 import { openOverlay, appHome, checking, closeOverlay, exec, focused, machines, pickFiles, props,
-         run, shared, setShared, spaces, terminals, theme } from "herdr";
+         run, shared, setShared, spaces, terminals, theme, window } from "herdr";
 
 const terminal = () => focused()?.shown || focused()?.terminal;
 const compact = s => div().flex_1().min_w(0).truncate().child(s);
@@ -244,6 +244,7 @@ export default class Transfer extends View {
   }
 
   toggleRecent(path) {
+    if (this.busy) return;
     this.paths=this.paths.includes(path)?this.paths.filter(p=>p!==path):[...this.paths,path];
   }
 
@@ -253,18 +254,26 @@ export default class Transfer extends View {
         throw Error("Terminal changed. Copy the saved reference instead.");
     };
     check();
-    this.note="Uploaded · Waiting for the clipboard…";
+    this.note="Pasting into "+this.agent+"…";
     cx.notify();
-    await clipboardReady(cx,referenceText(this.paths,this.tag));
+    const expected=referenceText(this.paths,this.tag);
+    await clipboardReady(cx,expected);
     check();
-    closeOverlay(props().overlay);
+    // Keep the popup alive until Herdr has accepted the terminal command.
+    if (focused()?.pane && !focused()?.shown) {
+      run("pane.focus",{terminal:this.id});
+      await cx.sleep(30);
+      check();
+    }
+    if (cx.read_from_clipboard()!==expected) throw Error("Clipboard changed. Select Paste to retry.");
     run("terminal.paste");
+    closeOverlay(props().overlay);
   }
 
   reference(cx,paste) {
-    if (this.busy) return;
+    if (this.busy || !this.paths.length) return;
     if (!paste) {
-      cx.write_to_clipboard(this.paths.map(p=>(this.tag?"@":"")+p).join(" "));
+      cx.write_to_clipboard(this.paths.join("\n"));
       this.note="Copied to clipboard.";
       return;
     }
@@ -299,6 +308,8 @@ export default class Transfer extends View {
         .child(btn("remember","Remember",()=>{setShared(this.key,this.target); this.note="Saved for this space.";})));
     if (this.busy) body.child(div().text_color(t.accent).child(this.note));
     if (this.choices) {
+      body.child(row().child(label("Paste format"))
+        .child(btn("format",this.tag?"Claude @":"Plain path",()=>this.tag=!this.tag)));
       body.child(row().child(btn("here","This computer",()=>this.choose("local")))
         .child(label("SSH host")).child(input(this.host))
         .child(btn("use","Use SSH",()=>this.choose("ssh:"+this.host.value().trim()))));
@@ -337,11 +348,9 @@ export default class Transfer extends View {
       body.child(items);
     }
     if (this.paths.length) {
-      body.child(row().child(btn("tag","Claude @",()=>this.tag=true,this.tag))
-        .child(btn("path","Codex / Path",()=>this.tag=false,!this.tag))
-        .child(compact(this.paths.length>1?this.paths.length+" files selected":(this.tag?"@":"")+this.paths[0]))
-        .child(btn("copy","Copy",c=>this.reference(c,false)))
-        .child(btn("paste","Copy & paste",c=>this.reference(c,true),true)));
+      body.child(row().child(compact(this.paths.length>1?this.paths.length+" files selected":(this.tag?"@":"")+this.paths[0]))
+        .child(btn("copy","Copy path",c=>this.reference(c,false)))
+        .child(btn("paste",this.busy?"Pasting…":"Paste",c=>this.reference(c,true),true)));
     }
     body
       .child(row().child(label("Project path")).child(input(this.rootInput))
