@@ -71,9 +71,10 @@ elif action in ("list", "worktree"):
     rows = []
     for p in path.iterdir():
         if not p.is_symlink() and (p.is_dir() or p.is_file()):
-            rows.append([p.name,p.is_dir()])
+            info = p.stat()
+            rows.append([p.name,p.is_dir(),info.st_size,int(info.st_mtime)])
     rows.sort(key=lambda r:(not r[1],r[0].casefold()))
-    print(json.dumps(dict(path=str(path),parent=str(path.parent),rows=rows[:500],limited=len(rows)>500)))
+    print(json.dumps(dict(path=str(path),parent=str(path.parent),rows=rows[:5000],limited=len(rows)>5000)))
 elif action == "get":
     if not path.is_file() or path.is_symlink(): raise ValueError("Choose a regular file")
     with path.open("rb") as f:
