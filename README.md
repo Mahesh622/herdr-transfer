@@ -41,6 +41,19 @@ Search covers the open folder only. Start a search with a dot to see hidden file
 
 The sections below that mention **Save & paste**, **Recent uploads**, **Change**, **Worktree** or **Clear cache now** refer to the screen behind **More**.
 
+The window reopens in the folders, sort order and highlighted row where you left it, per server. Going up highlights the folder you came from.
+
+## Claude Code plugin
+
+The `transfer-files` skill lets Claude copy or sync files and folders with rsync. Install it inside Claude Code:
+
+```
+/plugin marketplace add Mahesh622/herdr-transfer
+/plugin install herdr-transfer@herdr-transfer
+```
+
+Then ask, for example, "sync this folder to ~/work on the server". It needs rsync on both machines and SSH with a trusted host and key. It never deletes files, and only `sync` mode overwrites them.
+
 ## Downloads
 
 Open **Ctrl+Alt+Shift+D**, verify the project and server, then press **Refresh files** once. Only this explicit action scans the server. It fetches a compressed list of filenames from .claude/worktrees and stores it privately under ~/.cache/herdr-transfer/filenames on this computer. New or removed files appear after the next manual refresh. There is no background refresh. Find and Ctrl+Alt+D filename matching run locally. A full path skips the list entirely. Browse and actual file transfers still contact the server.

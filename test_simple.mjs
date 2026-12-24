@@ -5,7 +5,7 @@ const any=()=>new Proxy(function(){},{get:(_,k)=>k===Symbol.toPrimitive?()=>"":a
 let task;
 const ctx={View:class{},InputState:{new:({value})=>({value:()=>value,set_value:v=>value=v,on(){}})},Input:any(),ScrollHandle:{new:()=>({scroll_to_item(){}})},closeOverlay:()=>{},
   div:any(),h_flex:any(),v_flex:any(),theme:any(),focused:()=>({space:"s",terminal:"t1"}),terminals:()=>[],
-  spaces:()=>[{id:"s"}],machines:()=>[{name:"box"}],shared:()=>null,checking:()=>false,props:()=>({})};
+  spaces:()=>[{id:"s"}],machines:()=>[{name:"box"}],shared:()=>null,setShared:()=>{},checking:()=>false,props:()=>({})};
 const v=vm.runInNewContext(src+"\nnew Transfer()",{...ctx});
 const rows=[["b10.txt",false,5,300],["b2.txt",false,900,100],["Zed",true,1,50],[".x",false,1,1],["a.log",false,50,200]];
 v.request=async r=>r.op==="projects"?[]:{path:r.dir,rows:rows.map(x=>[...x])};
@@ -80,4 +80,30 @@ assert.equal(got.src,"local");
 assert.equal(got.target,"machine:one");
 assert.equal(got.dir,"/srv/inbox");
 console.log("ticks sent from the destination side passed");
+
+// Going up highlights the folder left, and reopening restores folders, highlight, sort and side.
+const state=new Map();
+ctx.shared=k=>state.get(k); ctx.setShared=(k,val)=>state.set(k,val);
+const tree={"/h":[["alpha",true,0,1],["work",true,0,2]],"/h/work":[["a.txt",false,1,1],["b.txt",false,2,2]]};
+const listing=async r=>{
+  if(r.op==="projects")return [];
+  const dir=r.dir.startsWith("~")?"/h":r.dir;
+  return {path:dir,parent:dir.slice(0,dir.lastIndexOf("/"))||"/",rows:tree[dir]||[],missing:!tree[dir]};
+};
+const open=async()=>{const w=vm.runInNewContext(src+"\nnew Transfer()",{...ctx});w.request=listing;w.init({},cx);await task;return w;};
+const first=await open();
+first.go(cx,"theirs","/h/work"); await task;
+first.go(cx,"theirs","/h"); await task;
+assert.equal(first.highlighted("theirs"),"work");
+first.go(cx,"theirs","/h/work"); await task;
+first.active="theirs"; first.sortBy("theirs","size"); first.move("theirs",1);
+const left=first.highlighted("theirs");
+const second=await open();
+assert.equal(second.sides.theirs.path,"/h/work");
+assert.equal(second.sides.theirs.sort,"size");
+assert.equal(second.highlighted("theirs"),left);
+assert.equal(second.active,"theirs");
+delete tree["/h/work"];
+assert.equal((await open()).sides.theirs.path,"/h");
+console.log("reopen and focus-on-up passed");
 

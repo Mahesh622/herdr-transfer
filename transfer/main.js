@@ -100,7 +100,7 @@ export default class Transfer extends View {
     this.status = "";
     for (const key of ["mine","theirs"]) {
       const side = this.sides[key];
-      const focused = (_,c) => { if (this.active !== key) { this.active = key; c.notify(); } };
+      const focused = (_,c) => { if (this.active !== key && !this.busy) { this.active = key; this.remember(); c.notify(); } };
       side.input.on("submit",(e,c)=> e?.secondary ? this.transfer(c,key) : this.go(c,key));
       side.input.on("focus",focused);
       side.search.on("focus",focused);
@@ -124,10 +124,13 @@ export default class Transfer extends View {
     }
     this.shownTarget = this.target;
     this.step(cx,"Opening folders…",async () => {
-      await this.load("mine","~/Downloads");
-      if (this.target !== "local") await this.load("theirs",this.startDir(this.target) || "~");
+      const active = shared("transfer.state")?.active || "theirs";
+      await this.restore("mine","~/Downloads");
+      if (this.target !== "local") await this.restore("theirs",this.startDir(this.target) || "~");
+      this.active = active;
+      this.remember();
       this.status = this.target === "local" ? "Choose a server above." : "";
-      this.sides.theirs.search.focus?.();
+      this.sides[this.active].search.focus?.();
     });
   }
 
@@ -178,6 +181,7 @@ export default class Transfer extends View {
     side.reverse = side.sort === sort && !side.reverse;
     side.sort = sort;
     side.at = null;
+    this.remember();
   }
 
   sortLabel(side, sort) {
@@ -205,6 +209,7 @@ export default class Transfer extends View {
     side.at = (this.cursor(key,list) + step + list.length) % list.length;
     side.moved = true;
     side.scroll?.scroll_to_item(side.at);
+    this.remember();
   }
 
   open(cx, key, [name,folder]) {
@@ -263,6 +268,7 @@ export default class Transfer extends View {
     else if (k === "tab") {
       this.active = key === "mine" ? "theirs" : "mine";
       this.sides[this.active].search.focus?.();
+      this.remember();
     } else if (control && k === "f") {
       this.filters = !this.filters;
       side.search.focus?.();
@@ -277,8 +283,42 @@ export default class Transfer extends View {
     cx.notify();
   }
 
-  async load(key, dir) {
+  // The name under the highlight, so it can be found again.
+  highlighted(key) {
+    const list = this.entries(key);
+    return list[this.cursor(key,list)]?.[0];
+  }
+
+  // Folders, highlight, sort and side, so the window reopens where it was closed.
+  remember() {
+    const {mine,theirs} = this.sides;
+    const state = {...(shared("transfer.state") || {}), active:this.active};
+    const keep = (side,key) => side.path && !side.missing ?
+      {path:side.path, at:this.highlighted(key), sort:side.sort, reverse:side.reverse} : null;
+    state.mine = keep(mine,"mine") || state.mine;
+    if (this.target !== "local" && this.shownTarget === this.target)
+      state[this.target] = keep(theirs,"theirs") || state[this.target];
+    setShared("transfer.state",state);
+  }
+
+  // Open the remembered folder; fall back if it has gone.
+  async restore(key, fallback) {
+    const saved = shared("transfer.state")?.[key === "mine" ? "mine" : this.target];
     const side = this.sides[key];
+    side.sort = saved?.sort || "name";
+    side.reverse = !!saved?.reverse;
+    if (saved) {
+      try {
+        await this.load(key,saved.path,saved.at);
+        if (!side.missing) return;
+      } catch(_) { /* The saved folder cannot be opened any more. */ }
+    }
+    await this.load(key,fallback);
+  }
+
+  async load(key, dir, focus) {
+    const side = this.sides[key];
+    const previous = side.path, before = previous ? this.highlighted(key) : null;
     const data = await this.request({op:"list", target:key === "mine" ? "local" : this.target, dir});
     side.path = data.path;
     side.parent = data.parent;
@@ -288,10 +328,16 @@ export default class Transfer extends View {
     side.picked.clear();
     side.at = null;
     side.moved = false;
-    side.scroll?.scroll_to_item(0);
     if (side.input.value() !== data.path || side.shown !== data.path) side.search.set_value("");
     side.shown = data.path;
     side.input.set_value(data.path);
+    const below = data.path.replace(/\/$/,"")+"/";
+    const name = focus || (previous === data.path ? before :
+      previous?.startsWith(below) ? previous.slice(below.length).split("/")[0] : null);
+    const at = name ? this.entries(key).findIndex(row => row[0] === name) : -1;
+    if (at >= 0) { side.at = at; side.moved = true; }
+    side.scroll?.scroll_to_item(at >= 0 ? at : 0);
+    this.remember();
   }
 
   go(cx, key, dir) {
@@ -321,7 +367,10 @@ export default class Transfer extends View {
     side.picked.clear();
     this.sent = [];
     this.status = "";
-    if (this.target !== "local") this.go(cx,"theirs",this.startDir(this.target) || "~");
+    if (this.target !== "local") this.step(cx,"Opening folder…",async () => {
+      await this.restore("theirs",this.startDir(this.target) || "~");
+      this.status = "";
+    });
   }
 
   // from "mine" uploads to the server, from "theirs" downloads to this computer.
