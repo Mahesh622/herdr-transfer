@@ -1,0 +1,5 @@
+{
+  "name": "herdr-transfer",
+  "owner": {"name": "Mahesh622"},
+  "plugins": [{"name": "herdr-transfer", "source": "./", "description": "Copy or sync files between this computer and your remote machines."}]
+}

@@ -1,5 +1,5 @@
 import { View, div } from "gpui-kit";
-import { Input, InputState, h_flex, v_flex } from "gpui-base";
+import { Input, InputState, ScrollHandle, h_flex, v_flex } from "gpui-base";
 import { openOverlay, appHome, checking, closeOverlay, exec, focused, machines, pickFiles, props,
          run, shared, setShared, spaces, terminals, theme, window } from "herdr";
 
@@ -7,6 +7,26 @@ const terminal = () => focused()?.shown || focused()?.terminal;
 const compact = s => div().flex_1().min_w(0).truncate().child(s);
 const row = () => h_flex().items_center().gap(8).flex_none();
 const field = value => InputState.new({value});
+const sizeText = n => n < 1024 ? n+" B" : n < 1048576 ? (n/1024).toFixed(0)+" KB" :
+  n < 1073741824 ? (n/1048576).toFixed(1)+" MB" : (n/1073741824).toFixed(1)+" GB";
+const dateText = seconds => new Date(seconds*1000).toLocaleDateString("en-CA");
+const join = (dir,name) => dir.replace(/\/$/,"")+"/"+name;
+// "10mb", "500 KB", "2g" or plain bytes. NaN means not understood, null means empty.
+const parseSize = text => {
+  const t = text.trim().toLowerCase();
+  if (!t) return null;
+  const m = /^(\d+(?:\.\d+)?)\s*([kmg])?b?$/.exec(t);
+  return m ? Number(m[1]) * ({k:1024, m:1048576, g:1073741824}[m[2]] || 1) : NaN;
+};
+// "2026-12-24", or "7d", "2w", "3m" meaning that long ago. Result is in seconds.
+const parseDate = (text, endOfDay) => {
+  const t = text.trim().toLowerCase();
+  if (!t) return null;
+  const ago = /^(\d+)\s*([dwm])$/.exec(t);
+  if (ago) return Date.now()/1000 - Number(ago[1]) * {d:86400, w:604800, m:2592000}[ago[2]];
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(t)) return NaN;
+  return new Date(t+(endOfDay ? "T23:59:59" : "T00:00:00")).getTime()/1000;
+};
 const cache = "~/.cache/herdr-uploads";
 
 
@@ -62,6 +82,420 @@ export default class Transfer extends View {
       catch(e) { this.note = String(e); }
       cx.notify();
     });
+    this.initSimple(cx);
+  }
+
+  // Simple screen: this computer on the left, the server on the right.
+  initSimple(cx) {
+    this.advanced = false;
+    const box = placeholder => InputState.new({value:"",placeholder});
+    const side = path => ({input:field(path), path:"", parent:"", rows:[], limited:false, picked:new Set(),
+      search:box("Search, then press Enter"), sort:"name", reverse:false, at:null, moved:false,
+      minSize:box("Min size, e.g. 1mb"), maxSize:box("Max size, e.g. 20mb"),
+      from:box("From: 2026-12-01 or 7d"), to:box("To: 2026-12-24 or 1d")});
+    this.sides = {mine:side("~/Downloads"), theirs:side("~")};
+    this.active = "theirs";
+    this.filters = false;
+    this.sent = [];
+    this.status = "";
+    for (const key of ["mine","theirs"]) {
+      const side = this.sides[key];
+      const focused = (_,c) => { if (this.active !== key && !this.busy) { this.active = key; this.remember(); c.notify(); } };
+      side.input.on("submit",(e,c)=> e?.secondary ? this.transfer(c,key) : this.go(c,key));
+      side.input.on("focus",focused);
+      side.search.on("focus",focused);
+      side.search.on("change",(_,c)=>{ side.at = null; side.moved = false; c.notify(); });
+      side.search.on("submit",(e,c)=> e?.secondary ? this.transfer(c,key) : this.enter(c,key));
+      for (const name of ["minSize","maxSize","from","to"]) {
+        side[name].on("focus",focused);
+        side[name].on("change",(_,c)=>{ side.at = null; c.notify(); });
+        side[name].on("submit",(_,c)=>{ side.search.focus?.(); c.notify(); });
+      }
+    }
+    if (!checking()) {
+      this.handle = cx.focus_handle?.();
+      for (const key of ["mine","theirs"]) this.sides[key].scroll = ScrollHandle.new();
+    }
+    if (checking()) return;
+    if (this.target === "local") {
+      const named = machines().filter(m => m.name), last = shared("transfer.last");
+      const machine = named.find(m => "machine:"+m.name === last) || named[0];
+      if (machine) this.choose("machine:"+machine.name);
+    }
+    this.shownTarget = this.target;
+    this.step(cx,"Opening folders…",async () => {
+      const active = shared("transfer.state")?.active || "theirs";
+      await this.restore("mine","~/Downloads");
+      if (this.target !== "local") await this.restore("theirs",this.startDir(this.target) || "~");
+      this.active = active;
+      this.remember();
+      this.status = this.target === "local" ? "Choose a server above." : "";
+      this.sides[this.active].search.focus?.();
+    });
+  }
+
+  step(cx, message, fn) {
+    if (this.busy) return;
+    this.busy = true;
+    this.status = message;
+    cx.notify();
+    cx.spawn(async c => {
+      try { await fn(c); }
+      catch(e) { this.status = String(e); }
+      finally { this.busy = false; c.notify(); }
+    });
+  }
+
+  // Rows after search, size/date filters and sort. Folders always come first.
+  visibleRows(key) {
+    const side = this.sides[key];
+    const words = side.search.value().toLowerCase().split(/\s+/).filter(Boolean);
+    const hidden = words.some(w=>w.startsWith("."));
+    const value = v => Number.isNaN(v) ? null : v;
+    const min = value(parseSize(side.minSize.value())), max = value(parseSize(side.maxSize.value()));
+    const from = value(parseDate(side.from.value())), to = value(parseDate(side.to.value(),true));
+    const byName = (a,b) => a[0].localeCompare(b[0],undefined,{numeric:true,sensitivity:"base"});
+    const order = {name:byName, date:(a,b)=>b[3]-a[3] || byName(a,b), size:(a,b)=>b[2]-a[2] || byName(a,b)}[side.sort];
+    return side.rows
+      .filter(([name,folder,size,modified]) =>
+        (hidden || !name.startsWith(".")) && words.every(w=>name.toLowerCase().includes(w)) &&
+        (folder || ((min === null || size >= min) && (max === null || size <= max))) &&
+        (from === null || modified >= from) && (to === null || modified <= to))
+      .sort((a,b) => (b[1]-a[1]) || (side.reverse ? -order(a,b) : order(a,b)));
+  }
+
+  filtered(key) {
+    const side = this.sides[key];
+    return ["minSize","maxSize","from","to"].some(name => side[name].value().trim());
+  }
+
+  badFilter(key) {
+    const side = this.sides[key];
+    return [parseSize(side.minSize.value()), parseSize(side.maxSize.value()),
+      parseDate(side.from.value()), parseDate(side.to.value())].some(Number.isNaN);
+  }
+
+  // Name starts A to Z; date and size start newest and largest. Picking it again reverses.
+  sortBy(key, sort) {
+    const side = this.sides[key];
+    side.reverse = side.sort === sort && !side.reverse;
+    side.sort = sort;
+    side.at = null;
+    this.remember();
+  }
+
+  sortLabel(side, sort) {
+    const title = {name:"Name",date:"Date",size:"Size"}[sort];
+    if (side.sort !== sort) return title;
+    return title + ((sort === "name") !== side.reverse ? " ↑" : " ↓");
+  }
+
+  // What the list shows: ".." to go up (when not searching), then the rows.
+  entries(key) {
+    const side = this.sides[key];
+    const rows = this.visibleRows(key).slice(0,300);
+    return side.path && side.path !== side.parent && !side.search.value().trim() ? [["..",true], ...rows] : rows;
+  }
+
+  cursor(key, list=this.entries(key)) {
+    const side = this.sides[key];
+    const start = list[0]?.[0] === ".." && list.length > 1 ? 1 : 0;
+    return Math.max(0, Math.min(side.at ?? start, list.length-1));
+  }
+
+  move(key, step) {
+    const side = this.sides[key], list = this.entries(key);
+    if (!list.length) return;
+    side.at = (this.cursor(key,list) + step + list.length) % list.length;
+    side.moved = true;
+    side.scroll?.scroll_to_item(side.at);
+    this.remember();
+  }
+
+  open(cx, key, [name,folder]) {
+    const side = this.sides[key];
+    if (!folder) {
+      if (side.picked.has(name)) side.picked.delete(name);
+      else side.picked.add(name);
+      side.search.focus?.();
+      return;
+    }
+    const path = name === ".." ? side.parent : join(side.path,name);
+    this.step(cx,"Opening folder…",async () => {
+      await this.load(key,path);
+      this.status = "";
+      side.search.focus?.();
+    });
+  }
+
+  // Enter: an exact name or the only matching folder wins, otherwise the highlighted row.
+  enter(cx, key) {
+    const side = this.sides[key];
+    if (this.busy) return;
+    const typed = side.search.value().trim().toLowerCase();
+    const list = this.entries(key);
+    let hit = list[this.cursor(key,list)];
+    if (typed && !side.moved) {
+      const folders = list.filter(row => row[1]);
+      hit = list.find(row => row[0].toLowerCase() === typed) || (folders.length === 1 ? folders[0] : hit);
+    }
+    if (!hit) this.status = "Nothing matches.";
+    else this.open(cx,key,hit);
+    cx.notify();
+  }
+
+  // Ctrl+Enter: copy what is ticked. After ticking on one side you can move to the
+  // other to choose the folder, so ticks there count too. With none, the highlighted file.
+  transfer(cx, key) {
+    if (this.busy) return;
+    const other = key === "mine" ? "theirs" : "mine";
+    if (!this.sides[key].picked.size && this.sides[other].picked.size) key = other;
+    const side = this.sides[key];
+    if (!side.picked.size) {
+      const list = this.entries(key), hit = list[this.cursor(key,list)];
+      if (hit && !hit[1]) side.picked.add(hit[0]);
+    }
+    this.copyAcross(cx,key);
+    cx.notify();
+  }
+
+  keypress(e, cx) {
+    const key = this.active, side = this.sides[key], k = e.key, control = e.modifiers?.control;
+    if (k === "down") this.move(key,1);
+    else if (k === "up") this.move(key,-1);
+    else if (k === "pagedown") this.move(key,10);
+    else if (k === "pageup") this.move(key,-10);
+    else if (k === "tab") {
+      this.active = key === "mine" ? "theirs" : "mine";
+      this.sides[this.active].search.focus?.();
+      this.remember();
+    } else if (control && k === "f") {
+      this.filters = !this.filters;
+      side.search.focus?.();
+    } else if (control && k === "s") this.sortBy(key,{name:"date",date:"size",size:"name"}[side.sort]);
+    else if (control && k === "r") this.sortBy(key,side.sort);
+    else if (k === "escape") {
+      if (side.search.value()) { side.search.set_value(""); side.at = null; }
+      else if (this.filters) this.filters = false;
+      else closeOverlay(props().overlay);
+    } else return;
+    cx.stop_propagation();
+    cx.notify();
+  }
+
+  // The name under the highlight, so it can be found again.
+  highlighted(key) {
+    const list = this.entries(key);
+    return list[this.cursor(key,list)]?.[0];
+  }
+
+  // Folders, highlight, sort and side, so the window reopens where it was closed.
+  remember() {
+    const {mine,theirs} = this.sides;
+    const state = {...(shared("transfer.state") || {}), active:this.active};
+    const keep = (side,key) => side.path && !side.missing ?
+      {path:side.path, at:this.highlighted(key), sort:side.sort, reverse:side.reverse} : null;
+    state.mine = keep(mine,"mine") || state.mine;
+    if (this.target !== "local" && this.shownTarget === this.target)
+      state[this.target] = keep(theirs,"theirs") || state[this.target];
+    setShared("transfer.state",state);
+  }
+
+  // Open the remembered folder; fall back if it has gone.
+  async restore(key, fallback) {
+    const saved = shared("transfer.state")?.[key === "mine" ? "mine" : this.target];
+    const side = this.sides[key];
+    side.sort = saved?.sort || "name";
+    side.reverse = !!saved?.reverse;
+    if (saved) {
+      try {
+        await this.load(key,saved.path,saved.at);
+        if (!side.missing) return;
+      } catch(_) { /* The saved folder cannot be opened any more. */ }
+    }
+    await this.load(key,fallback);
+  }
+
+  async load(key, dir, focus) {
+    const side = this.sides[key];
+    const previous = side.path, before = previous ? this.highlighted(key) : null;
+    const data = await this.request({op:"list", target:key === "mine" ? "local" : this.target, dir});
+    side.path = data.path;
+    side.parent = data.parent;
+    side.rows = data.rows;
+    side.limited = data.limited;
+    side.missing = data.missing;
+    side.picked.clear();
+    side.at = null;
+    side.moved = false;
+    if (side.input.value() !== data.path || side.shown !== data.path) side.search.set_value("");
+    side.shown = data.path;
+    side.input.set_value(data.path);
+    const below = data.path.replace(/\/$/,"")+"/";
+    const name = focus || (previous === data.path ? before :
+      previous?.startsWith(below) ? previous.slice(below.length).split("/")[0] : null);
+    const at = name ? this.entries(key).findIndex(row => row[0] === name) : -1;
+    if (at >= 0) { side.at = at; side.moved = true; }
+    side.scroll?.scroll_to_item(at >= 0 ? at : 0);
+    this.remember();
+  }
+
+  go(cx, key, dir) {
+    if (key === "theirs" && this.target === "local") { this.status = "Choose a server first."; return; }
+    this.step(cx,"Opening folder…",async () => {
+      await this.load(key, dir || this.sides[key].input.value().trim() || "~");
+      this.status = "";
+    });
+  }
+
+  server(cx, target) {
+    if (this.busy) return;
+    this.choose(target);
+    setShared("transfer.last",target);
+    this.showServer(cx);
+  }
+
+  // A different server starts clean: nothing stays ticked for the previous one.
+  showServer(cx) {
+    this.shownTarget = this.target;
+    const side = this.sides.theirs;
+    side.path = ""; side.parent = ""; side.rows = []; side.missing = false; side.limited = false;
+    side.search.set_value("");
+    side.input.set_value("~");
+    side.at = null;
+    this.sides.mine.picked.clear();
+    side.picked.clear();
+    this.sent = [];
+    this.status = "";
+    if (this.target !== "local") this.step(cx,"Opening folder…",async () => {
+      await this.restore("theirs",this.startDir(this.target) || "~");
+      this.status = "";
+    });
+  }
+
+  // from "mine" uploads to the server, from "theirs" downloads to this computer.
+  copyAcross(cx, from, clipboard=false) {
+    const up = from === "mine";
+    const source = this.sides[from], dest = this.sides[up ? "theirs" : "mine"];
+    if (this.target === "local") { this.status = "Choose a server first."; return; }
+    if (!dest.path) { this.status = "Open the destination folder first."; return; }
+    const files = [...source.picked].map(name => source.path.replace(/\/$/,"")+"/"+name);
+    if (!clipboard && !files.length) { this.status = "Tick at least one file first."; return; }
+    this.sent = [];
+    this.step(cx, up ? "Sending to server… please wait." : "Getting from server… please wait.", async () => {
+      const done = await this.request({op:clipboard ? "clip" : "files", files,
+        src:up ? "local" : this.target, target:up ? this.target : "local", dir:dest.path, name:""});
+      source.picked.clear();
+      await this.load(up ? "theirs" : "mine", dest.path);
+      this.sent = done;
+      this.status = "Done. " + done.length + " file(s) " + (up ? "sent to the server" : "saved on this computer") +
+        " in " + dest.path;
+    });
+  }
+
+  renderSimple(cx) {
+    const t = theme();
+    const btn = (id,label,fn,hot=false,always=false) => div().id(id).rounded(7).px(11).py(7)
+      .bg(hot?t.solid:t.raised).text_color(hot?t.solid_foreground:t.foreground)
+      .cursor_pointer().hover(s=>s.opacity(0.8)).on_click((_,c)=>{
+        if (always || !this.busy) { fn(c); c.notify(); }
+      }).child(label);
+    const remote = this.target !== "local";
+    const serverName = remote ? this.target.slice(this.target.indexOf(":")+1) : "not chosen";
+    const input = state => Input.new(state).flex_1().min_w(0).h(32).px(8).rounded(6)
+      .bg(t.background).border_1().border_color(t.input).text_color(t.foreground);
+    const column = (key, title, action) => {
+      const side = this.sides[key], active = this.active === key;
+      const entries = this.entries(key), at = this.cursor(key,entries);
+      const list = v_flex().id("list-"+key).h(340).flex_none().gap(2).overflow_y_scrollbar();
+      if (side.scroll) list.track_scroll(side.scroll);
+      entries.forEach(([name,folder,size,modified],i) => {
+        const picked = side.picked.has(name);
+        // Size and date appear only while sorting or filtering by them.
+        const dated = side.sort === "date" || side.from.value() || side.to.value();
+        const sized = !folder && (side.sort === "size" || side.minSize.value() || side.maxSize.value());
+        const detail = name === ".." ? "" :
+          [sized ? sizeText(size) : "", dated ? dateText(modified) : ""].filter(Boolean).join("  ·  ");
+        const item = row().id(key+"-"+i).rounded(6).px(8).py(4).cursor_pointer()
+          .hover(s=>s.bg(t.raised))
+          .on_click((_,c) => {
+            if (this.busy) return;
+            this.active = key;
+            side.at = i;
+            this.open(c,key,[name,folder]);
+            c.notify();
+          })
+          .child(div().w(16).text_color(picked ? t.accent : t.muted).child(folder ? "▸" : picked ? "✓" : "□"))
+          .child(compact(name === ".." ? ".. (up one folder)" : folder ? name+"/" : name));
+        if (active && i === at) item.bg(t.raised).border_1().border_color(t.accent);
+        else if (picked) item.bg(t.raised);
+        if (detail) item.child(div().flex_none().text_size(11).text_color(t.muted).child(detail));
+        list.child(item);
+      });
+      if (!entries.length) list.child(div().px(8).text_color(t.muted).child(
+        side.missing ? "This folder does not exist" : side.search.value() || this.filtered(key) ? "No match" :
+          side.path ? "Empty folder" : "Not opened yet"));
+      if (side.rows.length > 300 || side.limited)
+        list.child(div().px(8).text_color(t.muted).child("Long folder. Search to find more."));
+      const search = input(side.search);
+      if (active) search.border_color(t.accent);
+      const panel = v_flex().flex_1().min_w(0).gap(8)
+        .child(div().font_semibold().text_color(active ? t.accent : t.foreground).child(title))
+        .child(row().child(input(side.input))
+          .child(btn("up-"+key,"↑",c => { if (side.path) this.go(c,key,side.parent); })))
+        .child(row().child(search)
+          .child(btn("filter-"+key, this.sortLabel(side,side.sort) + (this.filtered(key) ? "  •" : ""),
+            () => { this.active = key; this.filters = !this.filters; }, this.filtered(key))));
+      if (this.filters) {
+        const sorts = row().child(div().text_color(t.muted).child("Sort"));
+        for (const sort of ["name","date","size"])
+          sorts.child(btn("sort-"+sort+"-"+key, this.sortLabel(side,sort), () => this.sortBy(key,sort), side.sort === sort));
+        sorts.child(btn("reset-"+key,"Reset",() => {
+          for (const name of ["minSize","maxSize","from","to"]) side[name].set_value("");
+          side.sort = "name"; side.reverse = false; side.at = null;
+        }));
+        panel.child(sorts)
+          .child(row().child(input(side.minSize)).child(input(side.maxSize)))
+          .child(row().child(input(side.from)).child(input(side.to)));
+        if (this.badFilter(key)) panel.child(div().text_color(t.accent)
+          .child("Use sizes like 500kb or 2mb, and dates like 2026-12-01 or 7d."));
+      }
+      panel.child(list);
+      // The action appears once something is ticked.
+      if (side.picked.size) panel.child(btn("copy-"+key, action+"  ("+side.picked.size+")", c => this.copyAcross(c,key), true));
+      return panel;
+    };
+    const named = machines().filter(m => m.name);
+    const body = v_flex().id("transfer-simple").size_full()
+      .on_key_down((e,c) => this.keypress(e,c)).p(16).gap(12).bg(t.popover)
+      .text_size(13).text_color(t.foreground).overflow_y_scrollbar()
+      .child(row().child(compact("Transfer files").font_semibold().text_size(16))
+        .child(btn("clip-send","Send clipboard",c => this.copyAcross(c,"mine",true)))
+        .child(btn("more","More",() => this.advanced = true))
+        .child(btn("close","✕",() => closeOverlay(props().overlay),false,true)));
+    if (named.length > 1 || !remote || this.target !== "machine:"+named[0]?.name) {
+      const servers = row();
+      for (const m of named)
+        servers.child(btn("s-"+m.name, m.name, c => this.server(c,"machine:"+m.name), this.target === "machine:"+m.name));
+      if (!named.length) servers.child(compact("Connect a machine in Herdr, or add an SSH host under More."));
+      body.child(servers);
+    }
+    body.child(h_flex().gap(16).items_start().flex_none()
+      .child(column("mine","This computer","Send to server  →"))
+      .child(column("theirs",serverName,"←  Get to this computer")));
+    if (this.handle) body.track_focus(this.handle);
+    body.child(div().text_size(11).text_color(t.muted)
+      .child("↑↓ move · Enter open/tick · Ctrl+Enter copy · Tab switch side · Ctrl+F filter · Esc back/close"));
+    // A message shows only when there is something to say.
+    if (this.status) {
+      const message = row().child(compact(this.status).text_color(this.busy ? t.accent : t.muted));
+      if (this.sent.length) message.child(btn("copy-sent","Copy saved path",c => {
+        c.write_to_clipboard(this.sent.join("\n"));
+        this.status = "Path copied.";
+      }));
+      body.child(message);
+    }
+    return body;
   }
 
   async request(data) {
@@ -286,6 +720,7 @@ export default class Transfer extends View {
   }
 
   render(cx) {
+    if (!this.advanced) return this.renderSimple(cx);
     const t = theme();
     const btn = (id,label,fn,hot=false) => div().id(id).rounded(7).px(11).py(7)
       .bg(hot?t.solid:t.raised).text_color(hot?t.solid_foreground:t.foreground)
@@ -299,6 +734,7 @@ export default class Transfer extends View {
       .text_size(13).text_color(t.foreground).overflow_y_scrollbar()
       .child(row().child(div().font_semibold().text_size(17).child("Transfer"))
         .child(compact(this.agent+"  ·  "+(this.id || "no terminal")))
+        .child(btn("simple","← Simple view",c=>{this.advanced=false; if (this.shownTarget!==this.target) this.showServer(c);}))
         .child(btn("downloads","Downloads",()=>{const source=this.target, start=this.rootInput.value();
           closeOverlay(props().overlay);
           openOverlay({mod:"transfer-download",kind:"popup",at:"top",offset:38,width:740,height:0.8,props:{source,start}});}))
@@ -379,7 +815,7 @@ export default class Transfer extends View {
       if (d.path !== d.root) header.child(btn("parent","↑ Parent",c=>this.openTree(c,d.parent)));
       body.child(header.child(btn("hide-tree","Hide",()=>this.tree=null)));
       const entries = v_flex().id("tree-list").h(220).flex_none().gap(3).overflow_y_scrollbar();
-      d.rows.forEach(([name,folder],i)=>{
+      d.rows.slice(0,500).forEach(([name,folder],i)=>{
         const path = d.path.replace(/\/$/,"")+"/"+name;
         entries.child(btn("tree-"+i,(folder?"▸  ":"↓  ")+name,c=>
           folder ? this.openTree(c,path) : this.send(c,"files",[path],true,d.target)));
@@ -393,7 +829,7 @@ export default class Transfer extends View {
       this.browse.forEach((d,i)=>{
         const col = v_flex().id("col"+i).flex_1().min_w(0).gap(3).overflow_y_scrollbar();
         col.child(btn("up"+i,(i?"Destination":"Local")+"  ↑  Parent",c=>this.list(c,!i,d.parent)));
-        d.rows.forEach(([name,folder],j)=>{
+        d.rows.slice(0,500).forEach(([name,folder],j)=>{
           const path = d.path.replace(/\/$/,"")+"/"+name;
           col.child(btn("entry"+i+"-"+j,(folder?"▸  ":i?"←  ":"→  ")+name,c=>
             folder?this.list(c,!i,path):this.send(c,"files",[path],!!i)));

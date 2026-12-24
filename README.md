@@ -19,9 +19,40 @@ python3 install.py
 | Ctrl+Alt+Shift+D | Browse server files and refresh the local filename list |
 | Ctrl+Alt+D | Download a copied file path |
 
-For a first test, open Transfer, verify the destination, copy a screenshot and choose **Save & paste**. Quick paste replaces the clipboard with the reference. Keep the extracted folder for updates or removal.
+For a first test, copy a screenshot, press Ctrl+Alt+V in a terminal and check the pasted path. Quick paste replaces the clipboard with the reference. Keep the extracted folder for updates or removal.
 
 The installer checks the mod, copies it to Herdr's mods folder, backs up changed keybindings and installs four shortcuts. It stops on shortcut conflicts. Existing layouts and Ctrl+V stay intact.
+
+## Transfer window
+
+Ctrl+Alt+Shift+V opens two panels: this computer on the left, the server on the right. Open the destination folder on one side, tick files on the other, then press **Send to server** or **Get to this computer**. It copies files, not folders, and never overwrites an existing file. **Send clipboard** uploads a copied screenshot, text or files into the open server folder.
+
+| Key | Action |
+| --- | --- |
+| Up, Down, Page Up, Page Down | Move the highlight |
+| Enter | Open the folder or tick the file. An exact name or the only matching folder wins |
+| Ctrl+Enter | Copy the ticked or highlighted files to the other side |
+| Tab | Switch panels |
+| Ctrl+F | Show or hide size, date and sort filters |
+| Ctrl+S, Ctrl+R | Change or reverse the sort |
+| Esc | Clear search, close filters, then close |
+
+Search covers the open folder only. Start a search with a dot to see hidden files. Sizes look like `500kb` or `2mb`; dates like `2026-12-01`, or `7d`, `2w`, `3m` for that long ago. Size filters apply to files only.
+
+The sections below that mention **Save & paste**, **Recent uploads**, **Change**, **Worktree** or **Clear cache now** refer to the screen behind **More**.
+
+The window reopens in the folders, sort order and highlighted row where you left it, per server. Going up highlights the folder you came from.
+
+## Claude Code plugin
+
+The `transfer-files` skill lets Claude copy or sync files and folders with rsync. Install it inside Claude Code:
+
+```
+/plugin marketplace add Mahesh622/herdr-transfer
+/plugin install herdr-transfer@herdr-transfer
+```
+
+Then ask, for example, "sync this folder to ~/work on the server". It needs rsync on both machines and SSH with a trusted host and key. It never deletes files, and only `sync` mode overwrites them.
 
 ## Downloads
 
