@@ -6,7 +6,7 @@ let task;
 const ctx={View:class{},InputState:{new:({value})=>({value:()=>value,set_value:v=>value=v,on(){}})},Input:any(),ScrollHandle:{new:()=>({scroll_to_item(){}})},closeOverlay:()=>{},
   div:any(),h_flex:any(),v_flex:any(),theme:any(),focused:()=>({space:"s",terminal:"t1"}),terminals:()=>[],
   spaces:()=>[{id:"s"}],machines:()=>[{name:"box"}],shared:()=>null,checking:()=>false,props:()=>({})};
-const v=vm.runInNewContext(src+"\nnew Transfer()",ctx);
+const v=vm.runInNewContext(src+"\nnew Transfer()",{...ctx});
 const rows=[["b10.txt",false,5,300],["b2.txt",false,900,100],["Zed",true,1,50],[".x",false,1,1],["a.log",false,50,200]];
 v.request=async r=>r.op==="projects"?[]:{path:r.dir,rows:rows.map(x=>[...x])};
 const cx={notify(){},spawn:f=>{task=f(cx);}};
@@ -40,3 +40,33 @@ v.request=async r=>{if(r.op==="files"){sent=r;return ["/srv/b2.txt"];} return re
 set("search","b2"); v.transfer(cx,"mine"); await task;
 assert.equal(sent.files.join(),"/h/Zed/b2.txt"); assert.equal(sent.dir,"/srv");
 console.log("search, filters, sort, keyboard and render passed");
+
+// Several machines: a new server starts clean and is remembered.
+const saved=new Map();
+ctx.machines=()=>[{name:"one"},{name:"two"}];
+ctx.shared=k=>saved.get(k); ctx.setShared=(k,val)=>saved.set(k,val);
+const seen=[];
+const multi=vm.runInNewContext(src+"\nnew Transfer()",{...ctx});
+multi.request=async r=>{if(r.op==="projects")return [];seen.push(r.target);return {path:r.dir,parent:"/",rows:[]};};
+multi.init({},cx); await task;
+assert.equal(multi.target,"machine:one");
+multi.sides.mine.picked.add("a.log"); multi.sides.theirs.picked.add("old.txt");
+multi.server(cx,"machine:two"); await task;
+assert.equal(seen.at(-1),"machine:two");
+assert.equal(multi.sides.mine.picked.size+multi.sides.theirs.picked.size,0);
+const again=vm.runInNewContext(src+"\nnew Transfer()",{...ctx});
+again.request=multi.request; again.init({},cx); await task;
+assert.equal(again.target,"machine:two");
+again.choose("machine:one"); again.showServer(cx); await task;
+assert.equal(again.shownTarget,"machine:one");
+assert.equal(seen.at(-1),"machine:one");
+// Getting copies only what is ticked on the server side.
+again.sides.mine.picked.add("local.txt"); again.sides.theirs.picked.add("remote.txt");
+again.sides.theirs.path="/srv";
+let got; again.request=async r=>{if(r.op==="files"){got=r;return ["x"];} return {path:r.dir,parent:"/",rows:[]};};
+again.copyAcross(cx,"theirs"); await task;
+assert.equal(got.files.join(),"/srv/remote.txt");
+assert.equal(got.src,"machine:one");
+assert.equal(got.target,"local");
+console.log("several machines and one-side copy passed");
+

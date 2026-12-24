@@ -118,9 +118,11 @@ export default class Transfer extends View {
     }
     if (checking()) return;
     if (this.target === "local") {
-      const machine = machines().find(m => m.name);
+      const named = machines().filter(m => m.name), last = shared("transfer.last");
+      const machine = named.find(m => "machine:"+m.name === last) || named[0];
       if (machine) this.choose("machine:"+machine.name);
     }
+    this.shownTarget = this.target;
     this.step(cx,"Opening folders…",async () => {
       await this.load("mine","~/Downloads");
       if (this.target !== "local") await this.load("theirs",this.startDir(this.target) || "~");
@@ -300,11 +302,23 @@ export default class Transfer extends View {
   server(cx, target) {
     if (this.busy) return;
     this.choose(target);
+    setShared("transfer.last",target);
+    this.showServer(cx);
+  }
+
+  // A different server starts clean: nothing stays ticked for the previous one.
+  showServer(cx) {
+    this.shownTarget = this.target;
     const side = this.sides.theirs;
-    side.path = ""; side.rows = []; side.picked.clear();
+    side.path = ""; side.parent = ""; side.rows = []; side.missing = false; side.limited = false;
+    side.search.set_value("");
     side.input.set_value("~");
+    side.at = null;
+    this.sides.mine.picked.clear();
+    side.picked.clear();
     this.sent = [];
-    this.go(cx,"theirs","~");
+    this.status = "";
+    if (this.target !== "local") this.go(cx,"theirs",this.startDir(this.target) || "~");
   }
 
   // from "mine" uploads to the server, from "theirs" downloads to this computer.
@@ -407,7 +421,7 @@ export default class Transfer extends View {
         .child(btn("clip-send","Send clipboard",c => this.copyAcross(c,"mine",true)))
         .child(btn("more","More",() => this.advanced = true))
         .child(btn("close","✕",() => closeOverlay(props().overlay),false,true)));
-    if (named.length > 1 || !remote) {
+    if (named.length > 1 || !remote || this.target !== "machine:"+named[0]?.name) {
       const servers = row();
       for (const m of named)
         servers.child(btn("s-"+m.name, m.name, c => this.server(c,"machine:"+m.name), this.target === "machine:"+m.name));
@@ -668,7 +682,7 @@ export default class Transfer extends View {
       .text_size(13).text_color(t.foreground).overflow_y_scrollbar()
       .child(row().child(div().font_semibold().text_size(17).child("Transfer"))
         .child(compact(this.agent+"  ·  "+(this.id || "no terminal")))
-        .child(btn("simple","← Simple view",()=>this.advanced=false))
+        .child(btn("simple","← Simple view",c=>{this.advanced=false; if (this.shownTarget!==this.target) this.showServer(c);}))
         .child(btn("downloads","Downloads",()=>{const source=this.target, start=this.rootInput.value();
           closeOverlay(props().overlay);
           openOverlay({mod:"transfer-download",kind:"popup",at:"top",offset:38,width:740,height:0.8,props:{source,start}});}))
