@@ -1,5 +1,5 @@
 {
   "name": "herdr-transfer",
   "description": "Copy or sync files between this computer and your Herdr or SSH machines.",
-  "version": "1.0.0"
+  "version": "1.0.1"
 }

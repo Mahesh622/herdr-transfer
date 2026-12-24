@@ -24,6 +24,8 @@ python3 ${CLAUDE_SKILL_DIR}/scripts/sync.py pull SOURCE... DEST_FOLDER --machine
 
 Nothing is ever deleted in either mode.
 
+Some machines allow only one shared folder. Paths there are relative to it: use `.` as the destination for its top level.
+
 ## Efficient use
 
 - Send only what the task needs, not the whole project.

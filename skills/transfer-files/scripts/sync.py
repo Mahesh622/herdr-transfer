@@ -33,7 +33,7 @@ def resolve(name, known):
 
 def build(args, host):
     """rsync arguments. Nothing is ever deleted; copy also never overwrites."""
-    cmd = ["rsync", "-rltz", "--partial", "--protect-args", "--itemize-changes", "--stats",
+    cmd = ["rsync", "-rltz", "--partial", "--itemize-changes", "--stats",
            "--mkpath", "-e", "ssh -oBatchMode=yes -oStrictHostKeyChecking=yes -oConnectTimeout=12"]
     if args.mode == "copy":
         cmd.append("--ignore-existing")
