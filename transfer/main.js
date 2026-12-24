@@ -101,7 +101,7 @@ export default class Transfer extends View {
     for (const key of ["mine","theirs"]) {
       const side = this.sides[key];
       const focused = (_,c) => { if (this.active !== key) { this.active = key; c.notify(); } };
-      side.input.on("submit",(_,c)=>this.go(c,key));
+      side.input.on("submit",(e,c)=> e?.secondary ? this.transfer(c,key) : this.go(c,key));
       side.input.on("focus",focused);
       side.search.on("focus",focused);
       side.search.on("change",(_,c)=>{ side.at = null; side.moved = false; c.notify(); });
@@ -239,10 +239,13 @@ export default class Transfer extends View {
     cx.notify();
   }
 
-  // Ctrl+Enter: copy the ticked files, or the highlighted one.
+  // Ctrl+Enter: copy what is ticked. After ticking on one side you can move to the
+  // other to choose the folder, so ticks there count too. With none, the highlighted file.
   transfer(cx, key) {
-    const side = this.sides[key];
     if (this.busy) return;
+    const other = key === "mine" ? "theirs" : "mine";
+    if (!this.sides[key].picked.size && this.sides[other].picked.size) key = other;
+    const side = this.sides[key];
     if (!side.picked.size) {
       const list = this.entries(key), hit = list[this.cursor(key,list)];
       if (hit && !hit[1]) side.picked.add(hit[0]);

@@ -70,3 +70,14 @@ assert.equal(got.src,"machine:one");
 assert.equal(got.target,"local");
 console.log("several machines and one-side copy passed");
 
+// Tick on this computer, move to the server to pick the folder, then Ctrl+Enter.
+again.sides.mine.picked.clear(); again.sides.theirs.picked.clear();
+again.sides.mine.path="/home/me"; again.sides.mine.picked.add("report.pdf");
+again.sides.theirs.path="/srv/inbox"; got=null;
+again.transfer(cx,"theirs"); await task;
+assert.equal(got.files.join(),"/home/me/report.pdf");
+assert.equal(got.src,"local");
+assert.equal(got.target,"machine:one");
+assert.equal(got.dir,"/srv/inbox");
+console.log("ticks sent from the destination side passed");
+
