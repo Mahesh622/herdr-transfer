@@ -8,7 +8,7 @@ import sys
 import tarfile
 import tempfile
 import time
-from bridge import command, call
+from bridge import command, call, machine_download
 
 SCRIPT = r'''
 import os, sys, json, tarfile, shutil, subprocess
@@ -129,10 +129,78 @@ def state(job):
     return folder/job
 
 
+def batches(names):
+    start = size = 0
+    for i, name in enumerate(names):
+        length = len(json.dumps(name))*2+2
+        if size and size+length > 64000:
+            yield start,names[start:i]
+            start,size = i,0
+        size += length
+    yield start,names[start:]
+
+
+def unpack_stream(args, stage, start, count, job, check, received):
+    import threading
+    allowed = {str(i):str(i+start) for i in range(count)}
+    last = 0
+    with tempfile.TemporaryFile() as errors, subprocess.Popen(
+            args,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=errors) as proc:
+        finished = threading.Event()
+        def watch_cancel():
+            while not finished.wait(.25):
+                if job.with_suffix(".cancel").exists():
+                    proc.kill()
+                    return
+        watcher = threading.Thread(target=watch_cancel,daemon=True)
+        watcher.start()
+        try:
+            try:
+                with tarfile.open(fileobj=proc.stdout,mode="r|",bufsize=256*1024) as archive:
+                    for member in archive:
+                        check()
+                        parts = Path(member.name).parts
+                        if not parts or parts[0] not in allowed or ".." in parts:
+                            raise ValueError("Invalid archive path")
+                        path = stage.joinpath(allowed[parts[0]],*parts[1:])
+                        if member.isdir():
+                            path.mkdir(parents=True,exist_ok=True)
+                        elif member.isfile():
+                            path.parent.mkdir(parents=True,exist_ok=True)
+                            with archive.extractfile(member) as src, path.open("xb") as out:
+                                while block := src.read(1024*1024):
+                                    out.write(block)
+                                    received += len(block)
+                                    if time.monotonic()-last>.25:
+                                        check()
+                                        job.write_text(str(received))
+                                        last=time.monotonic()
+                        else:
+                            raise ValueError("Unexpected archive entry")
+                # Consume tar padding before waiting so a writer cannot block.
+                while proc.stdout.read(65536):
+                    check()
+            except tarfile.TarError as exc:
+                check()
+                errors.seek(0)
+                raise ValueError(errors.read().decode(errors="replace")[-350:] or "Incomplete download") from exc
+            code=proc.wait()
+            check()
+            if code:
+                errors.seek(0)
+                raise ValueError(errors.read().decode(errors="replace")[-350:] or "Download failed")
+            return received
+        finally:
+            finished.set()
+            watcher.join()
+            if proc.poll() is None:
+                proc.kill()
+
+
 def receive(req, job):
     names = req["files"]
-    if not names or len(names)>500:
-        raise ValueError("Select 1–500 files or folders")
+    if not names:
+        raise ValueError("Select files or folders")
     if req.get("name") and len(names)!=1:
         raise ValueError("Save As requires one selection")
     dest = Path(req["dest"]).expanduser()
@@ -152,45 +220,26 @@ def receive(req, job):
     def check():
         if cancel.exists():
             raise ValueError("Download cancelled")
-    args = remote(req["target"],"archive",req["root"],"quick" if req.get("quick") else "",json.dumps(names))
-    with tempfile.TemporaryDirectory(dir=dest) as tmp, tempfile.TemporaryFile() as errors:
+    with tempfile.TemporaryDirectory(dir=dest) as tmp:
         stage = Path(tmp)
-        with tempfile.TemporaryFile(dir=dest) as data:
-            start = time.monotonic()
-            with subprocess.Popen(args,stdin=subprocess.DEVNULL,stdout=data,stderr=errors) as proc:
-                try:
-                    while proc.poll() is None:
-                        check()
-                        if time.monotonic()-start>550:
-                            raise ValueError("Download timed out")
-                        job.write_text(str(os.fstat(data.fileno()).st_size))
-                        time.sleep(.15)
-                finally:
-                    if proc.poll() is None:
-                        proc.kill()
-            if proc.returncode:
-                errors.seek(0)
-                raise ValueError(errors.read().decode(errors="replace").strip()[-250:] or "Download failed")
+        received = 0
+        # Bound the size of each command line independently of the selection count.
+        for start, batch in batches(names):
             check()
-            data.seek(0)
-            with tarfile.open(fileobj=data,mode="r|") as archive:
-                allowed = {str(i) for i in range(len(names))}
-                for member in archive:
+            if req["target"].startswith("machine:"):
+                for index, name in enumerate(batch,start):
                     check()
-                    parts = Path(member.name).parts
-                    if not parts or parts[0] not in allowed or ".." in parts:
-                        raise ValueError("Invalid archive path")
-                    path = stage.joinpath(*parts)
-                    if member.isdir():
-                        path.mkdir(parents=True,exist_ok=True)
-                    elif member.isfile():
-                        path.parent.mkdir(parents=True,exist_ok=True)
-                        with archive.extractfile(member) as src, path.open("xb") as out:
-                            while block := src.read(1024*1024):
-                                check()
-                                out.write(block)
-                    else:
-                        raise ValueError("Unexpected archive entry")
+                    raw=name if name.startswith(("/","~/")) else str(Path(req["root"])/name)
+                    def report(offset):
+                        check()
+                        job.write_text(str(received+offset))
+                    length=machine_download(req["target"],raw,stage/str(index),report,not req.get("quick"))
+                    if length is None:
+                        raise ValueError("Use the browser to select folders explicitly")
+                    received+=length
+                continue
+            args = remote(req["target"],"archive",req["root"],"quick" if req.get("quick") else "",json.dumps(batch))
+            received = unpack_stream(args,stage,start,len(batch),job,check,received)
         check()
         for i, out in enumerate(outputs):
             if not (stage/str(i)).exists():

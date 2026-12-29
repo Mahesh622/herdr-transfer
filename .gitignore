@@ -5,3 +5,4 @@ __pycache__/
 # Herdr regenerates these when checking mods.
 transfer*/gpui-kit.d.ts
 transfer*/jsconfig.json
+.transfer-stress-*/

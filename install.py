@@ -11,7 +11,7 @@ import sys
 
 root = Path(os.environ.get("HERDR_APP_HOME", Path.home()/".config/herdr-app"))
 base = Path(__file__).resolve().parent
-mods = {"transfer": ["main.js","mod.json","bridge.py","download.py"],
+mods = {"transfer": ["main.js","mod.json","bridge.py","download.py","worker.py"],
         "transfer-fetch": ["main.js","mod.json"],
         "transfer-download": ["main.js","mod.json"],
         "transfer-quick": ["main.js","mod.json"]}

@@ -29,6 +29,16 @@ async function clipboardReady(cx,text) {
   throw Error("Clipboard changed. Copy the saved path to retry.");
 }
 
+async function transferJob(data) {
+  for (;;) {
+    const result=await exec("python3",[appHome()+"/mods/transfer/worker.py",JSON.stringify(data),"bridge"],{timeout:60000});
+    if(result.code) throw Error(result.stderr.trim().slice(-350) || "Transfer failed");
+    const reply=JSON.parse(result.stdout);
+    if(!reply.pending) return reply;
+    data={resume:reply.pending};
+  }
+}
+
 export default class Transfer extends View {
   init(_, cx) {
     this.space = focused()?.space;
@@ -53,7 +63,7 @@ export default class Transfer extends View {
     this.tree = null;
     this.projects = [];
     this.paths = [];
-    this.note = "Choose a destination. Existing files are protected.";
+    this.note = "Save & paste uploads the clipboard and inserts its path.";
     if (!checking() && this.rootInput.value() && shared(this.prefKey())) {
       this.openTree(cx,null,true);
     }
@@ -65,6 +75,7 @@ export default class Transfer extends View {
   }
 
   async request(data) {
+    if (["clip","files","pick","download"].includes(data.op)) return transferJob(data);
     const res = await exec("python3", [appHome()+"/mods/transfer/bridge.py", JSON.stringify(data)], {timeout:600000});
     if (res.code) throw Error(res.stderr.trim() || "Transfer failed");
     return JSON.parse(res.stdout);
@@ -95,7 +106,7 @@ export default class Transfer extends View {
     this.paths = [];
     this.browse = null;
     this.choices = false;
-    this.note = "Destination selected for this transfer.";
+    this.note = "Destination changed. Open Change to remember it for this space.";
   }
 
   cacheAction(cx, preview=null) {
@@ -305,9 +316,11 @@ export default class Transfer extends View {
         .child(btn("close","Close",()=>closeOverlay(props().overlay))))
       .child(row().child(label("Destination")).child(compact(this.target))
         .child(btn("choose","Change",()=>this.choices=!this.choices))
-        .child(btn("remember","Remember",()=>{setShared(this.key,this.target); this.note="Saved for this space.";})));
-    if (this.busy) body.child(div().text_color(t.accent).child(this.note));
+        .child(btn("more",this.more?"Less":"More",()=>this.more=!this.more,this.more)));
+
     if (this.choices) {
+      body.child(row().child(compact(this.target))
+        .child(btn("remember","Remember for this space",()=>{setShared(this.key,this.target); this.note="Saved for this space.";this.choices=false;})));
       body.child(row().child(label("Paste format"))
         .child(btn("format",this.tag?"Claude @":"Plain path",()=>this.tag=!this.tag)));
       body.child(row().child(btn("here","This computer",()=>this.choose("local")))
@@ -316,16 +329,18 @@ export default class Transfer extends View {
       for (const m of machines()) if (m.name) body.child(btn("m"+m.name,m.name,()=>this.choose("machine:"+m.name)));
       for (const [name,dir,host] of this.projects) body.child(btn("p"+name,name+" · "+host,()=>this.choose("project:"+name,dir)));
     }
-    body.child(row().child(label("Save to")).child(input(this.folder)))
-      .child(row().child(label("Save As")).child(input(this.name))
-        .child(btn("clip","Save only",c=>this.send(c,"clip")))
-        .child(btn("clip-paste","Save & paste",c=>this.send(c,"clip",null,false,this.target,true),true)))
-      .child(div().text_size(12).text_color(t.dim).child("Leave the filename blank for automatic naming. Save As applies to clipboard items."))
-      .child(div().id("drop").rounded(8).border_1().border_color(t.border).p(12)
-        .on_drop((e,c)=>this.send(c,"files",e.paths))
-        .child(row().child(compact("Drop files here to send to "+this.target))
-          .child(btn("files","Choose files",c=>this.send(c,"pick")))
-          .child(btn("recent","Recent uploads",c=>this.showRecent(c),!!this.recent))));
+    body.child(row().child(label("Save to")).child(input(this.folder)));
+    if (this.more || this.name.value()) {
+      body.child(row().child(label("Save As")).child(input(this.name))
+        .child(btn("clip","Save only",c=>this.send(c,"clip"))));
+    }
+    body.child(div().id("drop").rounded(9).border_1().border_color(t.border).p(14)
+      .on_drop((e,c)=>this.send(c,"files",e.paths))
+      .child(row().child(compact("Drop files here"))
+        .child(btn("recent","Recent",c=>this.recent?this.recent=null:this.showRecent(c),!!this.recent))
+        .child(btn("files","Choose files",c=>this.send(c,"pick")))
+        .child(btn("clip-paste","Save & paste",c=>this.send(c,"clip",null,false,this.target,true),true))));
+    body.child(div().text_color(this.busy?t.accent:t.muted).child(this.note));
     if (this.recent) {
       const q=this.search.value().toLowerCase().trim();
       const matches=this.recent.filter(p=>p.toLowerCase().includes(q));
@@ -352,13 +367,13 @@ export default class Transfer extends View {
         .child(btn("copy","Copy path",c=>this.reference(c,false)))
         .child(btn("paste",this.busy?"Pasting…":"Paste",c=>this.reference(c,true),true)));
     }
+    if (!this.more) return body;
     body
       .child(row().child(label("Project path")).child(input(this.rootInput))
         .child(btn("worktree","Worktree",c=>this.openTree(c),true))
       )
       .child(row().child(label("Local folder")).child(input(this.local))
-        .child(btn("browse","Browse both",c=>this.list(c))))
-      .child(div().text_color(this.busy?t.accent:t.muted).child(this.note));
+        .child(btn("browse","Browse both",c=>this.list(c))));
     const preview = this.cachePreview;
     if (preview) {
       body.child(row().child(compact("Delete "+preview.count+" temporary clip(s) on "+preview.target+"?"))

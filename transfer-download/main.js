@@ -14,6 +14,16 @@ function parsePath(text) {
   return name;
 }
 
+async function transferJob(data) {
+  for (;;) {
+    const result=await exec("python3",[appHome()+"/mods/transfer/worker.py",JSON.stringify(data),"download"],{timeout:60000});
+    if(result.code) throw Error(result.stderr.trim().slice(-350) || "Transfer failed");
+    const reply=JSON.parse(result.stdout);
+    if(!reply.pending) return reply;
+    data={resume:reply.pending};
+  }
+}
+
 export default class Downloads extends View {
   init(_,cx) {
     const f=focused(), id=f?.shown || f?.terminal;
@@ -55,6 +65,7 @@ export default class Downloads extends View {
 
   async request(op,options={}) {
     const data={op,target:this.target,...options};
+    if (["clip","files","pick","download"].includes(data.op)) return transferJob(data);
     const res=await exec("python3",[appHome()+"/mods/transfer/download.py",JSON.stringify(data)],{timeout:600000});
     if(res.code) throw Error(res.stderr.trim().split("\n").pop() || "Request failed");
     return JSON.parse(res.stdout);
@@ -172,12 +183,12 @@ export default class Downloads extends View {
         .child(button("settings","Transfer",()=>{closeOverlay(props().overlay);run("mod.open",{name:"transfer"});}))
         .child(button("close","Close",()=>closeOverlay(props().overlay))));
     if(this.target && this.target!=="local") {
-      panel.child(row().child("Project").child(input(this.rootField))
-        .child(button("refresh","Refresh files",c=>this.task(c,a=>this.refresh(a))))
-        .child(button("browse","Browse",c=>this.task(c,async()=>{await this.resolveRoot();await this.read();}))));
       panel.child(row().child("Find file").child(input(this.filter))
-          .child(button("find","Find",c=>this.task(c,a=>this.find(a))))
-          .child(button("reset","Clear",c=>{this.filter.set_value("");this.selected.clear();this.rows=[];this.note="Search cleared.";})));
+        .child(button("find","Find",c=>this.task(c,a=>this.find(a)),true))
+        .child(button("refresh","Refresh files",c=>this.task(c,a=>this.refresh(a))))
+        .child(button("options",this.options?"Less":"More",()=>this.options=!this.options)));
+      if(this.options || !this.root) panel.child(row().child("Project").child(input(this.rootField))
+        .child(button("browse","Browse",c=>this.task(c,async()=>{await this.resolveRoot();await this.read();}))));
       if(this.root) {
         const nav=row().child(text(this.folder));
         if(this.folder!==this.root && this.folder.startsWith(this.root.replace(/\/$/,"")+"/")) nav.child(button("up","↑ Parent",c=>this.task(c,()=>this.read(parent(this.folder)))));
@@ -200,15 +211,15 @@ export default class Downloads extends View {
             try {const p=await pickFolder();if(p)this.dest.set_value(p);}
             catch(e){this.note=String(e);} c.notify();
           }))));
-        if(this.selected.size===1) panel.child(row().child("Save As").child(input(this.name)));
+        if(this.selected.size===1 && (this.options || this.name.value())) panel.child(row().child("Save As").child(input(this.name)));
         const actions=row().child(text(this.selected.size===1?[...this.selected][0]:this.selected.size+" selected"));
         if(this.job) actions.child(button("cancel","Cancel",c=>{
           const job=this.job;this.cancelled=true;this.note="Cancelling…";
           c.spawn(async c=>{try{await this.request("cancel",{job});}catch(e){this.note=String(e);c.notify();}});
         }));
-        else actions.child(button("none","Deselect",()=>{this.selected.clear();this.name.set_value("");}))
+        else if(this.selected.size) actions.child(button("none","Deselect",()=>{this.selected.clear();this.name.set_value("");}))
           .child(button("get","Download",c=>this.task(c,a=>this.download(a)),true));
-        panel.child(actions);
+        if(this.selected.size || this.job) panel.child(actions);
       }
     }
     panel.child(div().text_color(t.muted).child(this.note));

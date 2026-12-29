@@ -10,6 +10,7 @@ import tempfile
 import time
 from urllib.parse import urlsplit, unquote
 
+CHUNK = 4*1024*1024
 CONFIG = Path.home() / ".config/scp-select"
 REMOTE = r'''
 import json, os, sys, tempfile, shutil, stat
@@ -74,6 +75,23 @@ elif action in ("list", "worktree"):
             rows.append([p.name,p.is_dir()])
     rows.sort(key=lambda r:(not r[1],r[0].casefold()))
     print(json.dumps(dict(path=str(path),parent=str(path.parent),rows=rows[:500],limited=len(rows)>500)))
+elif action=="range":
+    if path.is_symlink(): raise ValueError("Choose a regular file")
+    if path.is_dir():
+        entries=[]
+        with os.scandir(path) as scan:
+            for item in scan:
+                if item.name!=".git" and (item.is_file(follow_symlinks=False) or item.is_dir(follow_symlinks=False)):
+                    entries.append(item.name)
+        print("folder")
+        print(json.dumps(entries))
+        sys.exit(0)
+    if not path.is_file(): raise ValueError("Choose a regular file")
+    with path.open("rb") as f:
+        info=os.fstat(f.fileno())
+        stamp=[info.st_size,info.st_mtime_ns,info.st_ino,info.st_dev]
+        f.seek(int(size))
+        sys.stdout.buffer.write(json.dumps(stamp).encode()+b"\n"+f.read(int(root)))
 elif action == "get":
     if not path.is_file() or path.is_symlink(): raise ValueError("Choose a regular file")
     with path.open("rb") as f:
@@ -83,12 +101,30 @@ elif action in ("put","put-cache"):
     if root and Path(root).resolve() not in path.resolve().parents:
         raise ValueError("Upload folder points outside the worktree")
     path.parent.mkdir(parents=True,exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=path.parent,delete=False) as f:
-        tmp = Path(f.name)
+    keep=False
+    if size.startswith("["):
+        token,offset,end,total=json.loads(size)
+        if len(token)!=32 or not token.isalnum(): raise ValueError("Invalid upload ID")
+        tmp=path.parent/(".herdr-"+token+".part")
+        if offset<0:
+            tmp.unlink(missing_ok=True)
+            sys.exit(0)
+        flags=os.O_WRONLY|os.O_NOFOLLOW
+        flags |= os.O_CREAT|os.O_EXCL if offset==0 else os.O_APPEND
+        handle=os.fdopen(os.open(tmp,flags,0o600),"wb")
+    else:
+        handle=tempfile.NamedTemporaryFile(dir=path.parent,delete=False)
+        tmp=Path(handle.name)
+        offset,end,total=0,int(size),int(size)
     try:
-        with tmp.open("wb") as f:
-            shutil.copyfileobj(sys.stdin.buffer,f)
-        if tmp.stat().st_size != int(size): raise ValueError("Incomplete transfer")
+        with handle as f:
+            if os.fstat(f.fileno()).st_size!=offset: raise ValueError("Upload offset changed")
+            shutil.copyfileobj(sys.stdin.buffer,f,1024*1024)
+        if tmp.stat().st_size!=end: raise ValueError("Incomplete transfer")
+        if end<total:
+            keep=True
+            print(json.dumps(end))
+            sys.exit(0)
         cache_upload = action=="put-cache" and path.parent==Path.home()/".cache/herdr-uploads"
         for number in range(1,10001):
             candidate = path if number==1 else path.with_name(f"{path.stem}-{number}{path.suffix}")
@@ -103,7 +139,7 @@ elif action in ("put","put-cache"):
         else:
             sys.exit("Too many copies. Choose a different filename.")
     finally:
-        tmp.unlink(missing_ok=True)
+        if not keep: tmp.unlink(missing_ok=True)
 '''
 
 
@@ -118,7 +154,7 @@ def command(target, action, path, size=0, root="", script=REMOTE):
         return args
     kind, value = target.split(":", 1)
     if kind == "machine":
-        return ["hc", "exec", "--on", value, "-i", "--timeout", "540", "--", *args]
+        return ["hc", "exec", "--on", value, "-i", "--timeout", "600", "--", *args]
     if kind == "ssh":
         import re
         if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.@-]*", value):
@@ -144,10 +180,64 @@ def command(target, action, path, size=0, root="", script=REMOTE):
 
 def call(args, source=None, output=sp.PIPE):
     result = sp.run(args, stdin=source or sp.DEVNULL, stdout=output,
-                    stderr=sp.PIPE, timeout=555)
+                    stderr=sp.PIPE)
     if result.returncode:
         raise ValueError(result.stderr.decode(errors="replace").strip()[-350:] or "Transfer failed")
     return result.stdout
+
+
+def machine_upload(dest, action, new, stream, total, root):
+    token=secrets.token_hex(16)
+    def args(start,end):
+        return command(dest,action,new,json.dumps([token,start,end,total]),root)
+    try:
+        offset=0
+        while offset<total:
+            block=stream.read(min(CHUNK,total-offset))
+            if not block: raise ValueError("Source file was truncated")
+            end=offset+len(block)
+            reply=sp.run(args(offset,end),input=block,capture_output=True)
+            if reply.returncode:
+                raise ValueError(reply.stderr.decode(errors="replace")[-350:] or "Upload failed")
+            value=json.loads(reply.stdout)
+            if end==total:
+                if not isinstance(value,str): raise ValueError("Missing upload result")
+                return value
+            if value!=end: raise ValueError("Unexpected upload offset")
+            offset=end
+    except Exception:
+        sp.run(args(-1,0),stdin=sp.DEVNULL,capture_output=True)
+        raise
+
+
+def machine_download(src,path,out,progress=None,folders=False):
+    stamp=None
+    offset=0
+    while True:
+        if progress: progress(offset)
+        raw=call(command(src,"range",path,offset,str(CHUNK)))
+        header,_,block=raw.partition(b"\n")
+        if header==b"folder" and not offset:
+            if not folders: return None
+            out.mkdir()
+            for name in json.loads(block):
+                if name in ("",".","..") or "/" in name:
+                    raise ValueError("Invalid directory entry")
+                def update(n):
+                    if progress: progress(offset+n)
+                offset+=machine_download(src,str(Path(path)/name),out/name,update,True)
+            return offset
+        current=json.loads(header)
+        if stamp is not None and stamp!=current:
+            raise ValueError("Source file changed during download")
+        stamp=current
+        if len(block)!=min(CHUNK,stamp[0]-offset):
+            raise ValueError("Incomplete download")
+        with out.open("ab" if offset else "wb") as f: f.write(block)
+        offset+=len(block)
+        if offset==stamp[0]:
+            if progress: progress(offset)
+            return offset
 
 
 def copy(src, path, dest, new, root="", auto_cache=False):
@@ -157,14 +247,40 @@ def copy(src, path, dest, new, root="", auto_cache=False):
             raise ValueError("Choose a regular file")
         with file.open("rb") as f:
             action = "put-cache" if auto_cache else "put"
-            return json.loads(call(command(dest, action, new, os.fstat(f.fileno()).st_size, root), f))
-    with tempfile.TemporaryFile(buffering=0) as f:
-        call(command(src, "get", path), output=f)
-        f.seek(0)
-        size = f.read(8)
-        if len(size) != 8 or os.fstat(f.fileno()).st_size != int.from_bytes(size, "big")+8:
+            total=os.fstat(f.fileno()).st_size
+            if dest.startswith("machine:") and total>CHUNK:
+                return machine_upload(dest,action,new,f,total,root)
+            return json.loads(call(command(dest, action, new, total, root), f))
+    # Stream downloads directly into a private file on the destination filesystem.
+    if dest != "local":
+        raise ValueError("Choose a local download folder")
+    out=Path(new).expanduser().absolute()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=out.parent, delete=False) as f:
+        tmp=Path(f.name)
+    try:
+        if src.startswith("machine:"):
+            if machine_download(src,path,tmp) is None: raise ValueError("Choose a regular file")
+            os.link(tmp,out)
+            return str(out)
+        with tempfile.TemporaryFile() as errors, sp.Popen(command(src,"get",path),
+                stdin=sp.DEVNULL,stdout=sp.PIPE,stderr=errors) as proc:
+            try:
+                size=proc.stdout.read(8)
+                with tmp.open("wb") as stream:
+                    import shutil
+                    shutil.copyfileobj(proc.stdout,stream,1024*1024)
+                if proc.wait():
+                    errors.seek(0)
+                    raise ValueError(errors.read().decode(errors="replace")[-350:] or "Download failed")
+            finally:
+                if proc.poll() is None: proc.kill()
+        if len(size)!=8 or tmp.stat().st_size!=int.from_bytes(size,"big"):
             raise ValueError("Incomplete download")
-        return json.loads(call(command(dest, "put", new, int.from_bytes(size, "big")), f))
+        os.link(tmp,out)
+        return str(out)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def clipboard(folder):

@@ -25,6 +25,16 @@ async function clipboardReady(cx,text) {
   throw Error("Clipboard changed. Copy the saved path to retry.");
 }
 
+async function transferJob(data) {
+  for (;;) {
+    const result=await exec("python3",[appHome()+"/mods/transfer/worker.py",JSON.stringify(data),"bridge"],{timeout:60000});
+    if(result.code) throw Error(result.stderr.trim().slice(-350) || "Transfer failed");
+    const reply=JSON.parse(result.stdout);
+    if(!reply.pending) return reply;
+    data={resume:reply.pending};
+  }
+}
+
 export default class QuickPaste extends View {
   init(_, cx) {
     this.message = "Preparing upload…";
@@ -59,9 +69,7 @@ export default class QuickPaste extends View {
     cx.timer.every(500,c=>{if(this.waiting)c.notify();});
     cx.spawn(async cx=>{
       try {
-        const result = await exec("python3",[appHome()+"/mods/transfer/bridge.py",JSON.stringify(request)],{timeout:600000});
-        if (result.code) throw Error(result.stderr.trim().slice(-240) || "Could not save clipboard");
-        const paths = JSON.parse(result.stdout);
+        const paths = await transferJob(request);
         if (!paths.length) throw Error("No files saved");
         this.paths = paths;
         const key="transfer.recent."+target;
