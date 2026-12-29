@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shlex
 import subprocess as sp
@@ -113,15 +114,31 @@ def projects():
     return json.loads(file.read_text())["projects"] if file.exists() else []
 
 
+def ssh_target(machine):
+    """The SSH address Herdr uses for a machine, if plain ssh can use it."""
+    try:
+        found = sp.run(["hc", "machine", "ls"], capture_output=True, timeout=20)
+        for m in json.loads(found.stdout)["machines"]:
+            if m["name"] == machine and re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.@-]*", m["target"]):
+                return m["target"]
+    except (OSError, ValueError, KeyError, sp.TimeoutExpired):
+        pass
+    return None
+
+
 def command(target, action, path, size=0, root="", script=REMOTE):
     args = ["python3", "-c", script, action, path, str(size), root]
     if target == "local":
         return args
     kind, value = target.split(":", 1)
+    # hc exec keeps only the first 8 MB of output, so file contents go over SSH.
+    if kind == "machine" and action in ("get", "archive"):
+        host = ssh_target(value)
+        if host:
+            kind, value = "ssh", host
     if kind == "machine":
         return ["hc", "exec", "--on", value, "-i", "--timeout", "540", "--", *args]
     if kind == "ssh":
-        import re
         if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.@-]*", value):
             raise ValueError("Use a host alias or user@host")
         return ["ssh", "-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",
