@@ -214,7 +214,8 @@ def receive(req, job):
             raise ValueError("Invalid filename")
         out = dest/name
         if os.path.lexists(out) or out in outputs:
-            raise ValueError("Name already in use: "+name+". Choose Save As or another folder.")
+            hint = "Edit Save As or choose another folder." if len(names)==1 else "Select this item alone to rename it, or choose another folder."
+            raise ValueError("Name already in use: "+name+". "+hint)
         outputs.append(out)
     cancel = job.with_suffix(".cancel")
     def check():

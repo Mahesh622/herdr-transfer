@@ -118,7 +118,7 @@ export default class Downloads extends View {
     this.folder=data.folder;
     this.rows=data.rows;
     if (quick && data.exact) {
-      this.selected.add(data.exact);
+      this.toggleSelection(data.exact);
       await this.download(cx,true);
       return;
     }
@@ -135,6 +135,12 @@ export default class Downloads extends View {
     this.folder=folder;
     this.rows=data.rows;
     this.note=data.limited ? "First 500 matches. Narrow your search." : this.rows.length+" entries";
+  }
+
+  toggleSelection(path) {
+    if(this.selected.has(path)) this.selected.delete(path);
+    else this.selected.add(path);
+    this.name.set_value(this.selected.size===1 ? [...this.selected][0].split("/").pop() : "");
   }
 
   async download(cx,quick=false) {
@@ -162,6 +168,17 @@ export default class Downloads extends View {
       this.note="Saved "+this.results.length+" item(s) · "+this.results[0];
       this.selected.clear();
       this.name.set_value("");
+    } catch(error) {
+      if(files.length!==1 || !String(error).includes("Name already in use:")) throw error;
+      const original=this.name.value() || files[0].split("/").pop();
+      const dot=original.lastIndexOf(".");
+      const stem=dot>0 ? original.slice(0,dot) : original;
+      const suffix=dot>0 ? original.slice(dot) : "";
+      const match=stem.match(/^(.*) \((\d+)\)$/);
+      const next=match ? match[1]+" ("+(Number(match[2])+1)+")" : stem+" (2)";
+      this.name.set_value(next+suffix);
+      this.note=original+" already exists. Edit Save As or click Download to try the suggested name.";
+      this.name.focus();
     } finally { this.job=null; }
   }
 
@@ -193,14 +210,14 @@ export default class Downloads extends View {
         const nav=row().child(text(this.folder));
         if(this.folder!==this.root && this.folder.startsWith(this.root.replace(/\/$/,"")+"/")) nav.child(button("up","↑ Parent",c=>this.task(c,()=>this.read(parent(this.folder)))));
         panel.child(nav);
-        const list=v_flex().id("download-files").h(210).flex_none().gap(3).overflow_y_scrollbar();
+        const list=v_flex().id("download-files").h(Math.min(210,this.rows.length*48+8)).flex_none().gap(3).overflow_y_scrollbar();
         this.rows.forEach(([name,dir],i)=>{
           const path=join(this.folder,name);
           const entry=v_flex().id("open"+i).cursor_pointer().min_w(0).flex_1().py(5)
             .child(div().truncate().text_color(dir?t.accent:t.foreground)
               .child((dir?"▸  ":"")+name.split("/").pop()));
           if(name.includes("/")) entry.child(div().truncate().text_size(11).text_color(t.muted).child(parent(name)));
-          const toggle=()=>this.selected.has(path)?this.selected.delete(path):this.selected.add(path);
+          const toggle=()=>this.toggleSelection(path);
           list.child(row().child(button("sel"+i,this.selected.has(path)?"✓":"□",toggle,this.selected.has(path)))
             .child(entry
               .on_click((_,c)=>{if(!this.busy){if(dir){this.filter.set_value("");this.task(c,()=>this.read(path));}else toggle();c.notify();}})));
@@ -211,7 +228,7 @@ export default class Downloads extends View {
             try {const p=await pickFolder();if(p)this.dest.set_value(p);}
             catch(e){this.note=String(e);} c.notify();
           }))));
-        if(this.selected.size===1 && (this.options || this.name.value())) panel.child(row().child("Save As").child(input(this.name)));
+        if(this.selected.size===1) panel.child(row().child("Save As").child(input(this.name)));
         const actions=row().child(text(this.selected.size===1?[...this.selected][0]:this.selected.size+" selected"));
         if(this.job) actions.child(button("cancel","Cancel",c=>{
           const job=this.job;this.cancelled=true;this.note="Cancelling…";

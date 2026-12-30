@@ -229,3 +229,25 @@ await pending;
 assert.match(excel.message,/Clipboard changed/);
 assert.equal(events.includes("terminal.paste"),false);
 console.log("Excel path quoting, delayed clipboard and stale clipboard checks passed");
+
+const conflict=loadMod("transfer-download","Downloads",context);
+context.checking=()=>true;
+conflict.selected=new Set();
+let suggested="", focusedName=false;
+conflict.name={value:()=>suggested,set_value:v=>suggested=v,focus:()=>focusedName=true};
+conflict.dest={value:()=>"/tmp"};
+conflict.toggleSelection("/remote/report.xlsx");
+assert.equal(suggested,"report.xlsx");
+conflict.request=async(op,req)=>{
+  if(op==="progress") return 0;
+  if(req.name==="report.xlsx") throw Error("Name already in use: report.xlsx");
+  return ["/tmp/"+req.name];
+};
+await conflict.download(dc,true);
+assert.equal(suggested,"report (2).xlsx");
+assert.ok(focusedName);
+assert.equal(conflict.selected.size,1);
+await conflict.download(dc);
+assert.equal(conflict.results[0],"/tmp/report (2).xlsx");
+assert.equal(conflict.selected.size,0);
+console.log("Save As collision and retry passed");
